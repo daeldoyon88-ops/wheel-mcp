@@ -1,5 +1,11 @@
 ---
-description: Git safety defaults
-alwaysApply: true
+description:
+globs:
+alwaysApply: false
 ---
-GIT_WRITES_FORBIDDEN_BY_DEFAULT and DANGEROUS_GIT_COMMANDS_FORBIDDEN are blocking. Preserve pre-existing changes and never use destructive Git operations.
+# ARCHIVE — règle non applicable
+
+Ancienne règle `20-wheel-git-safety`, désactivée le 2026-12-07 par décision du propriétaire du projet.
+Elle n'a plus aucun effet et ne doit pas être appliquée.
+Méthode de travail en vigueur : `.cursor/rules/00-wheel-critical-policy.mdc`.
+Contenu original : sauvegarde locale du 2026-12-07 (wheel-backups) et historique Git (HEAD 402f2836).

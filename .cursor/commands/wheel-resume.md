@@ -1,2 +1,6 @@
-# Wheel resume
-Run `node governance/tools/governance-preflight.mjs --resume`, then read the generated resumePoint.
+# Archive — commande non applicable
+
+Ancienne commande `wheel-resume`, désactivée le 2026-12-07 par décision du propriétaire du projet.
+Elle ne contient plus aucune instruction à exécuter.
+Méthode de travail en vigueur : `.cursor/rules/00-wheel-critical-policy.mdc`.
+Contenu original : sauvegarde locale du 2026-12-07 (wheel-backups) et historique Git (HEAD 402f2836).

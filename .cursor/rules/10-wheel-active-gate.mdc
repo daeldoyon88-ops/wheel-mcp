@@ -1,4 +1,11 @@
 ---
-description: Dynamic active context
+description:
+globs:
+alwaysApply: false
 ---
-Read governance/generated/ACTIVE_GATE_CONTEXT.json and verify governance/active/ACTIVE_GATE.json with the canonical preflight. Never hardcode a gate identifier, status, objective, or contract here.
+# ARCHIVE — règle non applicable
+
+Ancienne règle `10-wheel-active-gate`, désactivée le 2026-12-07 par décision du propriétaire du projet.
+Elle n'a plus aucun effet et ne doit pas être appliquée.
+Méthode de travail en vigueur : `.cursor/rules/00-wheel-critical-policy.mdc`.
+Contenu original : sauvegarde locale du 2026-12-07 (wheel-backups) et historique Git (HEAD 402f2836).

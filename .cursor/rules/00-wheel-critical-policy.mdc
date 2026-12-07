@@ -1,5 +1,29 @@
 ---
-description: Canonical governance policy
+description: Méthode de travail Wheel MCP Remote
 alwaysApply: true
 ---
-Use governance/PROJECT_CONSTITUTION.json. Enforce MAIN_AGENT_ONLY, SUBAGENTS_FORBIDDEN_BY_DEFAULT, NETWORK_FORBIDDEN_BY_DEFAULT, AUTHORIZED_PATHS_ONLY, NO_RESTART_FROM_ZERO, RESUME_FROM_CHECKPOINT, NO_HARDCODED_PASS, NO_CIRCULAR_VALIDATION, NO_FUTURE_LEAKAGE, NO_GATE_MANDATE_REDEFINITION, BLOCK_ON_AUTHORITY_CONFLICT, DETERMINISTIC_OPERATIONS_LOCAL, SEPARATE_SESSION_REINSPECTION, GENERATED_FILES_NON_CANONICAL, and HISTORICAL_REJECTED_NOT_ACTIVE, DEFERRED_CAPABILITY_MUST_BE_DURABLY_REGISTERED.
+# Wheel MCP Remote — méthode de travail
+
+## Ancienne gouvernance
+`governance/` et `checkpoints/` (gates, autorités GEE, manifestes, reçus, sceaux, ledgers,
+préflight) sont des archives historiques non contraignantes. Ne pas les appliquer ;
+ne pas les modifier ni les supprimer sans demande. Aucun préflight n'est requis.
+
+## Règles
+1. Une demande explicite d'implémentation du propriétaire autorise les modifications et
+   les tests locaux nécessaires dans son périmètre.
+2. Inspecter le code et ses dépendances avant toute modification.
+3. Préserver les fonctionnalités existantes et les protections financières (Expected Move,
+   POP, SAFE/BALANCED/AGGRESSIVE, vetos, rendements, Top Wheel, Combos, Journal POP).
+4. Vérifier la cohérence frontend, backend, API, fournisseurs et consommateurs concernés.
+5. Tester en proportion du risque, hors ligne si possible ; aucun test n'écrit dans `data/`.
+6. Préserver les données et les modifications locales existantes.
+7. Aucune opération Git destructive (clean, reset, restore, checkout de fichiers, stash,
+   add -A, add .). Commit seulement sur demande, avec des chemins explicites.
+8. Aucun push sans autorisation.
+9. Aucune dépense ni accès externe (réseau, Yahoo, IBKR) non autorisé.
+10. Rapporter honnêtement les modifications, les résultats des tests et les limites.
+11. Garder une possibilité de retour arrière.
+12. Ne pas élargir la modification demandée.
+
+Une revue indépendante peut être demandée pour les modifications financières critiques.

@@ -24,7 +24,7 @@ import {
   MODE_GRADE_RANK,
   resolveBalancedLegSelection,
 } from "./capitalComboPortfolio.js";
-import { selectPrincipalThreeLeg, selectPrincipalThreeLegFromRow } from "./threeLegSelection.js";
+import { resolvePrincipalLegMarketState, selectPrincipalThreeLeg, selectPrincipalThreeLegFromRow } from "./threeLegSelection.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DASHBOARD = fs.readFileSync(path.join(__dirname, "dashboard.jsx"), "utf8");
@@ -690,6 +690,7 @@ function loadComputeModeRecommendation() {
     "MODE_GRADE_RANK",
     "getFinalDisplayRecommendation",
     "selectPrincipalThreeLeg",
+    "resolvePrincipalLegMarketState",
     `${source}\nreturn { computeModeRecommendation, parseKnownEarningsDayCount };`,
   )(
     gradeLeg,
@@ -698,6 +699,7 @@ function loadComputeModeRecommendation() {
     MODE_GRADE_RANK,
     getFinalDisplayRecommendation,
     selectPrincipalThreeLeg,
+    resolvePrincipalLegMarketState,
   );
 }
 
@@ -710,6 +712,7 @@ const ORCL_FIXTURE_KIND = "FIXTURE_UI_NOT_HISTORICAL_QUOTE";
 const orclSafeWatch = {
   strike: 124,
   bid: 0.78,
+  ask: askForSpread(0.78, 21.71),
   premiumUsed: 0.78,
   spreadPct: 21.71,
   weeklyYield: 0.63,
@@ -719,6 +722,7 @@ const orclSafeWatch = {
 const orclAggressiveA = {
   strike: 125,
   bid: 1.02,
+  ask: askForSpread(1.02, 7.55),
   premiumUsed: 1.02,
   spreadPct: 7.55,
   weeklyYield: 0.82,
@@ -813,6 +817,7 @@ test("earnings — un rendement agressif de 1,20 ne réhabilite pas le veto", ()
   const safeStrike = {
     strike: 90,
     bid: 0.54,
+    ask: askForSpread(0.54, 8),
     premiumUsed: 0.54,
     spreadPct: 8,
     weeklyYield: 0.6,
@@ -822,6 +827,7 @@ test("earnings — un rendement agressif de 1,20 ne réhabilite pas le veto", ()
   const aggressiveStrike = {
     strike: 100,
     bid: 1.2,
+    ask: askForSpread(1.2, 12),
     premiumUsed: 1.2,
     spreadPct: 12,
     weeklyYield: 1.2,
@@ -866,5 +872,47 @@ test("earnings — un rendement agressif de 1,20 ne réhabilite pas le veto", ()
     });
     assert.notEqual(comboFacing.finalDisplayMode, "AGGRESSIVE");
     assert.equal(comboFacing.finalDisplayMode, "SAFE");
+  }
+});
+
+
+test("D3 — diagnostics seuls, conflits locaux et raisons définitives restent monotones", () => {
+  for (const upstream of [
+    { earningsRisk: true },
+    { definitiveRejections: { AGGRESSIVE: "earningsRisk" } },
+    { definitiveRejections: { AGGRESSIVE: "outside_earnings_veto" } },
+    { definitiveRejections: { AGGRESSIVE: true } },
+  ]) {
+    for (const days of [null, undefined, "inconnue", 30]) {
+      const original = structuredClone(upstream);
+      const card = recommendOrcl({ earningsDaysUntil: days,
+        hasUpcomingEarningsBeforeExpiration: false, hasEarningsBeforeExpiration: false,
+        candidate: { recommendationDiagnostics: upstream } });
+      assert.notEqual(card.recommendedMode, "AGGRESSIVE");
+      assert.equal(card.aggressiveGrade, "REJECT");
+      const exclusion = card.principalSelection.exclusions.find((x) => x.mode === "AGGRESSIVE");
+      assert.ok(exclusion?.reasonCode);
+      if (typeof upstream.definitiveRejections?.AGGRESSIVE === "string") {
+        assert.equal(exclusion.reasonCode, upstream.definitiveRejections.AGGRESSIVE);
+      }
+      assert.deepEqual(upstream, original);
+    }
+  }
+});
+
+test("D3 — fusion de toutes les jambes, raisons concurrentes et diagnostics invalides", () => {
+  const sources = [{ definitiveRejections: { SAFE: "safe_veto", AGGRESSIVE: "first_reason" }, reasons: ["upstream_reason"], custom: 42 },
+    { earningsRisk: true, definitiveRejections: { BALANCED: true, AGGRESSIVE: "second_reason" } }];
+  const card = recommendOrcl({ earningsDaysUntil: null, upstreamRecommendationDiagnostics: sources });
+  assert.equal(card.recommendedMode, "REJECT");
+  assert.deepEqual(card.recommendationDiagnostics.definitiveRejections,
+    { SAFE: "safe_veto", BALANCED: true, AGGRESSIVE: "first_reason" });
+  assert.ok(card.recommendationDiagnostics.reasons.includes("upstream_reason"));
+  assert.match(JSON.stringify(card.recommendationDiagnostics.upstreamRecommendationDiagnostics), /second_reason/);
+  assert.equal(card.recommendationDiagnostics.custom, 42);
+  for (const value of [false, true, 1, "earningsRisk", [], { earningsRisk: "true", definitiveRejections: { AGGRESSIVE: false } }]) {
+    const open = recommendOrcl({ candidate: { recommendationDiagnostics: value }, earningsDaysUntil: null });
+    assert.equal(open.recommendedMode, "AGGRESSIVE");
+    assert.equal(open.recommendationDiagnostics.earningsRisk, false);
   }
 });

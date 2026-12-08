@@ -23,7 +23,7 @@ function makeLeg(strike, periodYieldPct, {
   distancePct = -8,
   ticker = "TQQQ",
   dteDays = 3,
-  withBook = false,
+  withBook = true,
   bid = null,
   ask = null,
 } = {}) {
@@ -298,7 +298,8 @@ test("spreads 20, 20.01, 25, 30 et 35 respectent Top et le grade", () => {
   for (const spreadPct of [25, 30]) {
     const priority = selectPrincipalThreeLeg({
       safeLeg: makeLeg(90, 0.45, { spreadPct: 28, pop: 0.9, distancePct: -4 }),
-      aggressiveLeg: makeLeg(100, 1.2, { spreadPct, pop: 0.9, distancePct: -8 }),
+      // Carnet exact aux frontières : pas de dépassement dû au générateur inverse.
+      aggressiveLeg: makeLeg(100, 1.2, { spreadPct, pop: 0.9, distancePct: -8, bid: 200 - spreadPct, ask: 200 + spreadPct }),
     });
     assert.equal(priority.finalDisplayMode, "AGGRESSIVE", String(spreadPct));
     assert.equal(priority.finalDisplayGrade, "B");
@@ -307,7 +308,7 @@ test("spreads 20, 20.01, 25, 30 et 35 respectent Top et le grade", () => {
   }
 
   const at35 = selectPrincipalThreeLeg({
-    safeLeg: makeLeg(90, 0.45, { spreadPct: 35, pop: 0.9, distancePct: -8 }),
+    safeLeg: makeLeg(90, 0.45, { spreadPct: 35, pop: 0.9, distancePct: -8, bid: 165, ask: 235 }),
     aggressiveLeg: null,
   });
   assert.equal(at35.finalDisplayGrade, "WATCH");
@@ -328,7 +329,7 @@ test("une jambe WATCH reste visible et hors Top exécutables", () => {
 
 test("marché croisé et spread négatif ne gagnent jamais", () => {
   const crossed = makeLeg(100, 2, { spreadPct: 8, pop: 0.95, distancePct: -12, withBook: true, bid: 1.2, ask: 1 });
-  const negative = makeLeg(100, 2, { spreadPct: -4, pop: 0.95, distancePct: -12 });
+  const negative = makeLeg(100, 2, { spreadPct: -4, pop: 0.95, distancePct: -12, withBook: false });
   const safeLeg = makeLeg(90, 0.45, { spreadPct: 22, pop: 0.9, distancePct: -8 });
   for (const aggressiveLeg of [crossed, negative]) {
     const principal = selectPrincipalThreeLeg({ safeLeg, aggressiveLeg });
@@ -452,4 +453,66 @@ test("le veto earnings change seulement le ticker vetoé dans les combinaisons",
       .map((pick) => `${label}:${pick.strike}`),
   );
   assert.equal(vetoPicks.some((pick) => pick.startsWith("AGGRESSIVE:")), false);
+});
+
+test("D1 — quotes absentes ou invalides ne sont jamais exécutables", () => {
+  const invalid = [undefined, null, 0, -1, NaN, Infinity, "", "  ", "abc", false, true];
+  for (const side of ["bid", "ask"]) {
+    for (const value of invalid) {
+      const leg = makeLeg(90, 0.7, { withBook: true });
+      leg[side] = value;
+      const principal = selectPrincipalThreeLeg({ safeLeg: leg });
+      assert.equal(principal.executable, false, side + "=" + String(value));
+      assert.equal(principal.topExecutableEligible, false);
+      assert.notEqual(principal.finalDisplayGrade, "A");
+      assert.notEqual(principal.finalDisplayGrade, "B");
+    }
+  }
+  const zero = selectPrincipalThreeLeg({ safeLeg: { ...makeLeg(90, 0.7), bid: 0, ask: 0 } });
+  assert.equal(zero.executable, false);
+  assert.equal(zero.topExecutableEligible, false);
+});
+
+test("D1 — spread inconnu conservé ; carnet valide prioritaire sur les métadonnées", () => {
+  for (const spreadPct of [undefined, null, NaN, Infinity, "", "  ", "invalid", false, true, [], {}]) {
+    const principal = selectPrincipalThreeLeg({ safeLeg: { strike: 90, weeklyYield: 0.7, popProfitEstimated: 0.9, spreadPct } });
+    assert.equal(principal.spreadPct, null);
+    assert.equal(principal.executable, false);
+    assert.equal(principal.topExecutableEligible, false);
+    assert.equal(principal.finalDisplayGrade, "WATCH");
+    const validBook = selectPrincipalThreeLeg({ safeLeg: { strike: 90, weeklyYield: 0.7, popProfitEstimated: 0.9, spreadPct, bid: 1, ask: 1.1 } });
+    assert.equal(validBook.executable, true);
+    assert.equal(validBook.topExecutableEligible, true);
+    assert.ok(validBook.spreadPct > 0 && validBook.spreadPct < 10);
+  }
+  const negative = selectPrincipalThreeLeg({ safeLeg: { strike: 90, weeklyYield: 0.7, popProfitEstimated: 0.9, spreadPct: -1 } });
+  assert.equal(negative.executable, false);
+  assert.equal(negative.topExecutableEligible, false);
+});
+
+test("D1 — frontières POP et spread avec de vrais carnets", () => {
+  for (const [pop, expected] of [[0.849999, false], [0.85, true], [0.850001, true], [null, false]]) {
+    const principal = selectPrincipalThreeLeg({ safeLeg: makeLeg(90, 0.7, { pop, bid: 9, ask: 11 }) });
+    assert.equal(principal.spreadPct, 20);
+    assert.equal(principal.topExecutableEligible, expected);
+  }
+  const over = selectPrincipalThreeLeg({ safeLeg: makeLeg(90, 0.7, { bid: 9, ask: 11.01 }) });
+  assert.equal(over.topExecutableEligible, false);
+});
+
+test("D2 — veto natif avant classement, raison explicite et identité du fallback", () => {
+  const candidate = makeCandidate({ safeStrike: 90, aggressiveStrike: 100, safeSpreadPct: 8, aggressiveSpreadPct: 18,
+    chain: [makeLeg(95, 0.7, { spreadPct: 2, pop: 0.95 })] });
+  assert.equal(selectPrincipalThreeLegFromRow(candidate).finalDisplayMode, "BALANCED");
+  for (const reason of ["fixture_definitive_veto", true]) {
+    const vetoed = selectPrincipalThreeLegFromRow({ ...candidate, recommendationDiagnostics: { definitiveRejections: { BALANCED: reason } } });
+    assert.notEqual(vetoed.finalDisplayMode, "BALANCED");
+    assert.equal(vetoed.exclusions.find(x => x.mode === "BALANCED").reasonCode, reason === true ? "definitiveRejection" : reason);
+  }
+  const fallback = selectPrincipalThreeLegFromRow({ ...candidate, balancedPutCandidates: [], recommendationDiagnostics: { definitiveRejections: { BALANCED: "fixture_definitive_veto" } } });
+  assert.equal(fallback.legs.some(x => x.mode === "BALANCED"), false);
+  assert.equal(fallback.finalDisplayMode, "SAFE");
+  const explicit = selectPrincipalThreeLeg({ safeLeg: candidate.safeStrike, aggressiveLeg: candidate.aggressiveStrike,
+    earningsRisk: true, definitiveRejections: { AGGRESSIVE: "original_reason" } });
+  assert.equal(explicit.exclusions.find(x => x.mode === "AGGRESSIVE").reasonCode, "original_reason");
 });

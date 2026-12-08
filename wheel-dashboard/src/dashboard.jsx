@@ -96,7 +96,7 @@ import {
   SAFE_ANNUAL_SIMPLE_MIN_PCT,
   SAFE_BASE_PERIOD_MIN_PCT,
 } from "./capitalComboPortfolio.js";
-import { selectPrincipalThreeLeg, selectPrincipalThreeLegFromRow } from "./threeLegSelection.js";
+import { resolvePrincipalLegMarketState, selectPrincipalThreeLeg, selectPrincipalThreeLegFromRow } from "./threeLegSelection.js";
 import {
   formatCapBlockerReason,
   readCapitalOptimizerV2FlagsFromLocalStorage,
@@ -517,6 +517,43 @@ function parseKnownEarningsDayCount(value) {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+// Les décisions de sécurité sont monotones ; un recalcul local conserve les raisons amont.
+function mergeRecommendationDiagnostics(upstreamSources, local = {}) {
+  const isObject = (value) => value != null && typeof value === "object" && !Array.isArray(value);
+  const upstream = (Array.isArray(upstreamSources) ? upstreamSources : [upstreamSources]).filter(isObject);
+  const sources = [...upstream, ...(isObject(local) ? [local] : [])];
+  const merged = Object.assign({}, ...sources);
+  const definitiveRejections = {};
+  for (const mode of ["SAFE", "BALANCED", "AGGRESSIVE"]) {
+    for (const source of sources) {
+      const value = isObject(source.definitiveRejections) ? source.definitiveRejections[mode] : null;
+      if (typeof value === "string" && value.trim()) {
+        if (typeof definitiveRejections[mode] !== "string") definitiveRejections[mode] = value;
+      } else if (value === true && definitiveRejections[mode] == null) {
+        definitiveRejections[mode] = true;
+      }
+    }
+  }
+  merged.earningsRisk = sources.some((source) => source.earningsRisk === true);
+  merged.definitiveRejections = definitiveRejections;
+  merged.reasons = [...new Set(sources.flatMap((source) => Array.isArray(source.reasons)
+    ? source.reasons.filter((reason) => typeof reason === "string" && reason.trim()) : []))];
+  // Conserver aussi les raisons concurrentes et les autres diagnostics, sans muter les sources.
+  merged.upstreamRecommendationDiagnostics = upstream.flatMap((source) =>
+    Array.isArray(source.upstreamRecommendationDiagnostics)
+      ? source.upstreamRecommendationDiagnostics.filter(isObject) : [source]);
+  return merged;
+}
+
+function recommendationDiagnosticsFromRow(row) {
+  const days = parseKnownEarningsDayCount(row?.earningsDaysUntil);
+  return mergeRecommendationDiagnostics([row?.recommendationDiagnostics], {
+    definitiveRejections: row?.definitiveRejections,
+    earningsRisk: row?.hasUpcomingEarningsBeforeExpiration === true ||
+      row?.hasEarningsBeforeExpiration === true || (days != null && days >= 0 && days <= 7),
+  });
+}
+
 function computeModeRecommendation({
   safeStrike,
   aggressiveStrike,
@@ -528,7 +565,12 @@ function computeModeRecommendation({
   safeSpreadRescueDiagnostics = null,
   balancedResolution = null,
   candidate = null,
+  upstreamRecommendationDiagnostics = [],
 }) {
+  const upstreamDiagnostics = mergeRecommendationDiagnostics([
+    recommendationDiagnosticsFromRow(candidate),
+    ...(Array.isArray(upstreamRecommendationDiagnostics) ? upstreamRecommendationDiagnostics : [upstreamRecommendationDiagnostics]),
+  ]);
   const safePremium = Number(
     safeStrike?.premiumUsed ?? safeStrike?.bid ?? safeStrike?.mid ?? safeStrike?.premium
   );
@@ -538,10 +580,10 @@ function computeModeRecommendation({
       aggressiveStrike?.mid ??
       aggressiveStrike?.premium
   );
-  const safeSpreadPct = Number(safeStrike?.liquidity?.spreadPct ?? safeStrike?.spreadPct);
-  const aggressiveSpreadPct = Number(
-    aggressiveStrike?.liquidity?.spreadPct ?? aggressiveStrike?.spreadPct
-  );
+  const safeMarket = resolvePrincipalLegMarketState(safeStrike);
+  const aggressiveMarket = resolvePrincipalLegMarketState(aggressiveStrike);
+  const safeSpreadPct = safeMarket.spreadPct;
+  const aggressiveSpreadPct = aggressiveMarket.spreadPct;
   const aggressivePop = Number(
     aggressiveStrike?.popProfitEstimated ?? aggressiveStrike?.popEstimate
   );
@@ -557,11 +599,17 @@ function computeModeRecommendation({
 
   const knownEarningsDayCount = parseKnownEarningsDayCount(earningsDaysUntil);
   const earningsRisk =
+    upstreamDiagnostics.earningsRisk === true ||
     hasUpcomingEarningsBeforeExpiration === true ||
     hasEarningsBeforeExpiration === true ||
     (knownEarningsDayCount != null &&
       knownEarningsDayCount >= 0 &&
       knownEarningsDayCount <= 7);
+  const safetyDiagnostics = mergeRecommendationDiagnostics([upstreamDiagnostics], {
+    earningsRisk,
+    definitiveRejections: earningsRisk ? { AGGRESSIVE: "earningsRisk" } : {},
+  });
+  const definitiveRejections = safetyDiagnostics.definitiveRejections;
 
   const lowerBoundNearMax =
     Number.isFinite(lb) && Number.isFinite(px) && px > 0 ? lb + px * 0.02 : null;
@@ -624,19 +672,23 @@ function computeModeRecommendation({
   const safeDistancePct = Number(safeStrike?.distancePct);
   const aggressiveDistancePctDisplay = Number(aggressiveStrike?.distancePct);
 
-  const safeGrade = gradeLeg({
+  const guardedGrade = (market, veto, metrics) => {
+    if (veto || market.spreadRejected) return "REJECT";
+    if (!market.bookValid || market.spreadPct == null) return "WATCH";
+    return gradeLeg(metrics);
+  };
+  const safeGrade = guardedGrade(safeMarket, definitiveRejections.SAFE, {
     spreadPct: safeSpreadPct,
     weeklyYieldPct: safeWeeklyYieldPct,
     popDecimal: safePopDecimal,
   });
-  const aggressiveGrade = earningsRisk
-    ? "REJECT"
-    : gradeLeg({
-        spreadPct: aggressiveSpreadPct,
-        weeklyYieldPct: aggressiveWeeklyYieldPct,
-        popDecimal: aggressivePop,
-      });
-  const aggressivePriorityGrade = earningsRisk
+  const aggressiveGrade = guardedGrade(aggressiveMarket, definitiveRejections.AGGRESSIVE, {
+    spreadPct: aggressiveSpreadPct,
+    weeklyYieldPct: aggressiveWeeklyYieldPct,
+    popDecimal: aggressivePop,
+  });
+  const aggressivePriorityGrade = definitiveRejections.AGGRESSIVE ||
+    !aggressiveMarket.bookValid || aggressiveMarket.spreadPct == null || aggressiveMarket.spreadRejected
     ? null
     : getAggressivePriorityGrade({
         spreadPct: aggressiveSpreadPct,
@@ -670,7 +722,7 @@ function computeModeRecommendation({
     balancedResolution,
     candidate,
     earningsRisk,
-    definitiveRejections: earningsRisk ? { AGGRESSIVE: "earningsRisk" } : null,
+    definitiveRejections,
   });
   const normalizedRecommendation = getFinalDisplayRecommendation({
     safeStrike,
@@ -679,7 +731,7 @@ function computeModeRecommendation({
     aggressiveGrade,
     recommendedMode,
     recommendedGrade,
-    recommendationDiagnostics: {
+    recommendationDiagnostics: mergeRecommendationDiagnostics([safetyDiagnostics], {
       safeYieldPct: Number.isFinite(safeWeeklyYieldPct) ? Number(safeWeeklyYieldPct) : null,
       aggressiveYieldPct: Number.isFinite(aggressiveWeeklyYieldPct) ? Number(aggressiveWeeklyYieldPct) : null,
       safeSpreadPct: Number.isFinite(safeSpreadPct) ? Number(safeSpreadPct) : null,
@@ -692,8 +744,8 @@ function computeModeRecommendation({
       safeRank,
       aggressiveRank,
       earningsRisk,
-      ...(earningsRisk ? { definitiveRejections: { AGGRESSIVE: "earningsRisk" } } : {}),
-    },
+      definitiveRejections,
+    }),
   });
   recommendedMode = principalSelection.finalDisplayMode;
   recommendedGrade = principalSelection.finalDisplayGrade;
@@ -746,7 +798,7 @@ function computeModeRecommendation({
     recommendedGrade,
     recommendedReason,
     principalSelection,
-    recommendationDiagnostics: {
+    recommendationDiagnostics: mergeRecommendationDiagnostics([safetyDiagnostics], {
       premiumRatio: Number.isFinite(ratio) ? Number(ratio.toFixed(4)) : null,
       aggressiveSpreadPct: Number.isFinite(aggressiveSpreadPct) ? Number(aggressiveSpreadPct.toFixed(4)) : null,
       aggressivePop: Number.isFinite(aggressivePop) ? Number(aggressivePop.toFixed(6)) : null,
@@ -780,7 +832,7 @@ function computeModeRecommendation({
       ...(safeSpreadRescueDiagnostics && typeof safeSpreadRescueDiagnostics === "object"
         ? safeSpreadRescueDiagnostics
         : {}),
-    },
+    }),
   };
 }
 
@@ -1703,8 +1755,8 @@ function toDashboardCandidate_V12(item, index, selectedExpiration) {
     finalRank: finalDisplayRecommendation.finalRank,
     recommendedMode: modeRecommendation.recommendedMode,
     recommendedGrade: modeRecommendation.recommendedGrade,
-    finalDisplayMode: finalDisplayRecommendation.finalDisplayMode,
-    finalDisplayGrade: finalDisplayRecommendation.finalDisplayGrade,
+    finalDisplayMode: modeRecommendation.recommendedMode,
+    finalDisplayGrade: modeRecommendation.recommendedGrade,
     recommendedReason: modeRecommendation.recommendedReason,
     recommendationDiagnostics: modeRecommendation.recommendationDiagnostics,
     safeSpreadRescue: safeSpreadRescueDiagnostics,
@@ -4066,11 +4118,18 @@ function buildIbkrRetainedViewModel(item) {
     recommendedGrade: modeRecommendation.recommendedGrade,
     recommendationDiagnostics: modeRecommendation.recommendationDiagnostics,
   });
-  const finalDisplayMode = finalDisplayRecommendation.finalDisplayMode;
-  const finalDisplayGrade = finalDisplayRecommendation.finalDisplayGrade;
-  const selectedLeg = finalDisplayMode === "AGGRESSIVE" ? aggressiveStrike : safeStrike;
+  const finalDisplayMode = modeRecommendation.recommendedMode;
+  const finalDisplayGrade = modeRecommendation.recommendedGrade;
+  const selectedLeg = modeRecommendation.principalSelection.selectedLeg;
 
   return {
+    ticker: item?.ticker ?? item?.symbol ?? null,
+    recommendationDiagnostics: modeRecommendation.recommendationDiagnostics,
+    principalSelection: modeRecommendation.principalSelection,
+    recommendedMode: finalDisplayMode,
+    recommendedGrade: finalDisplayGrade,
+    safeGrade: modeRecommendation.safeGrade,
+    aggressiveGrade: modeRecommendation.aggressiveGrade,
     safeStrike,
     aggressiveStrike,
     finalDisplayMode,
@@ -4500,6 +4559,10 @@ function mergeIbkrIntoDashboardCandidate(yahooCandidate, ibkrCandidate, index, s
     hasEarningsBeforeExpiration:
       yahooCandidate?.hasEarningsBeforeExpiration ?? false,
     earningsDaysUntil: yahooCandidate?.earningsDaysUntil ?? null,
+    upstreamRecommendationDiagnostics: [
+      recommendationDiagnosticsFromRow(yahooCandidate),
+      recommendationDiagnosticsFromRow(ibkrCandidate),
+    ],
     candidate: {
       ...(ibkrDirectWithPop ?? yahooCandidate ?? {}),
       safeStrike: safeStrikeWithPop,
@@ -4618,8 +4681,8 @@ function mergeIbkrIntoDashboardCandidate(yahooCandidate, ibkrCandidate, index, s
     finalRank: finalDisplayRecommendation.finalRank,
     recommendedMode: modeRecommendation.recommendedMode,
     recommendedGrade: modeRecommendation.recommendedGrade,
-    finalDisplayMode: finalDisplayRecommendation.finalDisplayMode,
-    finalDisplayGrade: finalDisplayRecommendation.finalDisplayGrade,
+    finalDisplayMode: modeRecommendation.recommendedMode,
+    finalDisplayGrade: modeRecommendation.recommendedGrade,
     recommendedReason: modeRecommendation.recommendedReason,
     recommendationDiagnostics: modeRecommendation.recommendationDiagnostics,
     finalTradeQualityScore: ftqs.finalTradeQualityScore,

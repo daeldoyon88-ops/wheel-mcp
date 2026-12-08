@@ -43,14 +43,14 @@ function readDefinitiveRejections(value) {
 }
 
 function vetoForMode(mode, { earningsRisk = false, definitiveRejections = null } = {}) {
-  if (mode === "AGGRESSIVE" && earningsRisk === true) {
-    return { veto: true, vetoCode: "earningsRisk" };
-  }
   const code = definitiveRejections?.[mode];
   if (typeof code === "string" && code.trim()) {
     return { veto: true, vetoCode: code.trim() };
   }
   if (code === true) return { veto: true, vetoCode: "definitiveRejection" };
+  if (mode === "AGGRESSIVE" && earningsRisk === true) {
+    return { veto: true, vetoCode: "earningsRisk" };
+  }
   return { veto: false, vetoCode: null };
 }
 
@@ -91,6 +91,36 @@ function nativeResolutionFromRow(row) {
   return engine;
 }
 
+/** Carnet requis pour l'exécution ; les métriques conservées ne remplacent pas une quote. */
+export function resolvePrincipalLegMarketState(leg) {
+  const positiveQuote = (value) => {
+    const number = readKnownEarningsDayCount(value);
+    return number != null && number > 0 ? number : null;
+  };
+  const bid = positiveQuote(leg?.bid);
+  const ask = positiveQuote(leg?.ask);
+  const bookValid = bid != null && ask != null && ask >= bid;
+  const original = resolveLegSpreadDiagnostics(leg);
+  // R3 : un carnet valide prime. Un carnet invalide ne peut fabriquer un spread calculé.
+  const providedSpread = readKnownEarningsDayCount(leg?.liquidity?.spreadPct ?? leg?.spreadPct);
+  const spreadDiag = bookValid
+    ? original
+    : resolveLegSpreadDiagnostics({
+        ...leg,
+        bid: undefined,
+        ask: undefined,
+        spreadPct: providedSpread,
+        liquidity: { ...leg?.liquidity, spreadPct: providedSpread },
+      });
+  const rejectionReason = original.rejectionReason ?? spreadDiag.rejectionReason ?? null;
+  const rawSpread = spreadDiag.spreadPct;
+  const spreadPct = rawSpread != null && Number.isFinite(Number(rawSpread))
+    ? Number(rawSpread)
+    : null;
+  const spreadRejected = Boolean(rejectionReason) || (spreadPct != null && spreadPct < 0);
+  return { bookValid, spreadPct, spreadRejected, rejectionReason };
+}
+
 function evaluateLeg(mode, leg, { veto = false, vetoCode = null, allowPriority = false, source = null } = {}) {
   if (!leg || !Number.isFinite(Number(leg.strike))) {
     return {
@@ -106,15 +136,15 @@ function evaluateLeg(mode, leg, { veto = false, vetoCode = null, allowPriority =
     };
   }
 
-  const spreadDiag = resolveLegSpreadDiagnostics(leg);
-  const spreadPct = Number.isFinite(Number(spreadDiag.spreadPct)) ? Number(spreadDiag.spreadPct) : null;
-  const spreadRejected = Boolean(spreadDiag.rejectionReason) || (spreadPct != null && spreadPct < 0);
+  const market = resolvePrincipalLegMarketState(leg);
+  const { spreadPct, spreadRejected } = market;
+  const marketExecutable = market.bookValid && spreadPct != null && !spreadRejected;
   const periodYieldPct = getLegPeriodYieldPct(leg);
   const popDecimal = normalizeOptionalPopDecimal(leg.popProfitEstimated ?? leg.popEstimate);
   const popPct = popDecimal == null ? null : popDecimal * 100;
   const distancePct = getLegDistancePct(leg);
   const priority =
-    allowPriority && !veto && !spreadRejected
+    allowPriority && !veto && marketExecutable
       ? getAggressivePriorityGrade({
           spreadPct,
           weeklyYieldPct: periodYieldPct,
@@ -124,7 +154,9 @@ function evaluateLeg(mode, leg, { veto = false, vetoCode = null, allowPriority =
       : null;
   const baseGrade = spreadRejected
     ? "REJECT"
-    : gradeLeg({
+    : !marketExecutable
+      ? "WATCH"
+      : gradeLeg({
         spreadPct,
         weeklyYieldPct: periodYieldPct,
         popDecimal,
@@ -134,10 +166,10 @@ function evaluateLeg(mode, leg, { veto = false, vetoCode = null, allowPriority =
   const spreadFinite = spreadPct != null && spreadPct >= 0 && !spreadRejected;
   const gradeExecutable = grade === "A" || grade === "B";
   const admissible = !veto && !spreadRejected && grade !== "REJECT";
-  const executable = admissible && gradeExecutable && popKnown && spreadFinite;
+  const executable = admissible && gradeExecutable && popKnown && spreadFinite && marketExecutable;
   let reasonCode = null;
   if (veto) reasonCode = vetoCode || "earningsRisk";
-  else if (spreadDiag.rejectionReason) reasonCode = spreadDiag.rejectionReason;
+  else if (market.rejectionReason) reasonCode = market.rejectionReason;
   else if (spreadPct != null && spreadPct < 0) reasonCode = "NEGATIVE_SPREAD_PCT";
   else if (grade === "REJECT") reasonCode = "GRADE_REJECT";
   else if (gradeExecutable && !popKnown) reasonCode = "POP_UNKNOWN";
@@ -222,6 +254,7 @@ export function selectPrincipalThreeLeg({
   const resolution = balancedResolution ?? (candidate ? nativeResolutionFromRow(candidate) : null);
   const rejections = readDefinitiveRejections(definitiveRejections);
   const safeVeto = vetoForMode("SAFE", { definitiveRejections: rejections });
+  const balancedVeto = vetoForMode("BALANCED", { definitiveRejections: rejections });
   const aggressiveVeto = vetoForMode("AGGRESSIVE", { earningsRisk, definitiveRejections: rejections });
   const entries = [
     evaluateLeg("SAFE", safeLeg, safeVeto),
@@ -235,6 +268,7 @@ export function selectPrincipalThreeLeg({
   if (nativeLeg) {
     entries.push(
       evaluateLeg("BALANCED", nativeLeg, {
+        ...balancedVeto,
         source: BALANCED_LEG_SOURCES.NATIVE,
       }),
     );

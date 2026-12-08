@@ -507,6 +507,22 @@ function computeIbkrPriorityScore(candidate) {
   return { score, reasons: reasons.slice(0, 6) };
 }
 
+/**
+ * Table des candidats du scan Yahoo concerné, transmise explicitement à runAutoIbkrDirectScan
+ * pour le classement de priorité IBKR (lignes mapped ou cache relu, challengers compris).
+ * Ne dépend pas de l'état React (rendu précédent, ancienne fusion IBKR, lignes limitées à topN).
+ * Symboles normalisés comme orderedSymbols ; première occurrence conservée, comme le rang Yahoo.
+ */
+function buildCurrentScanCandidateBySymbol(rows) {
+  const table = new Map();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const symbol = String(row?.ticker || "").trim().toUpperCase();
+    if (!symbol || table.has(symbol)) continue;
+    table.set(symbol, row);
+  }
+  return table;
+}
+
 function parseKnownEarningsDayCount(value) {
   if (typeof value === "number") return Number.isFinite(value) ? value : null;
   if (typeof value !== "string") return null;
@@ -15290,13 +15306,16 @@ export default function Dashboard() {
 
       if (mode === "yahoo_shortlist" && Array.isArray(orderedSymbols) && orderedSymbols.length > 0) {
         sourceTag = "yahoo_shortlist";
+        // Table explicite du scan courant si fournie ; sinon état React (comportement antérieur).
+        const yahooCandidateLookup =
+          candidateBySymbol instanceof Map ? candidateBySymbol : candidateByTickerForPreIbkr;
         const seen = new Set();
         const rankedYahooPool = [];
         for (const raw of orderedSymbols) {
           const symbol = String(raw || "").trim().toUpperCase();
           if (!symbol || seen.has(symbol)) continue;
           seen.add(symbol);
-          const candidate = candidateByTickerForPreIbkr.get(symbol) ?? null;
+          const candidate = yahooCandidateLookup.get(symbol) ?? null;
           const { score, reasons } = computeIbkrPriorityScore(candidate);
           rankedYahooPool.push({
             symbol,
@@ -15841,6 +15860,7 @@ export default function Dashboard() {
             forceYahooShortlistOnly: true,
             mode: "yahoo_shortlist",
             orderedSymbols: yahooOrdered,
+            candidateBySymbol: buildCurrentScanCandidateBySymbol(mapped),
             expirationYmd: lockedExpiration,
             yahooMappedLength: mapped.length,
             poolSource,
@@ -15979,6 +15999,7 @@ export default function Dashboard() {
               forceYahooShortlistOnly: true,
               mode: "yahoo_shortlist",
               orderedSymbols: yahooOrdered,
+              candidateBySymbol: buildCurrentScanCandidateBySymbol(taggedForIbkr),
               expirationYmd: ibkrExp,
               yahooMappedLength: taggedForIbkr.length,
             });

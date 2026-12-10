@@ -97,7 +97,8 @@ import {
   SAFE_ANNUAL_SIMPLE_MIN_PCT,
   SAFE_BASE_PERIOD_MIN_PCT,
 } from "./capitalComboPortfolio.js";
-import { describePrincipalAdmission, resolvePrincipalLegMarketState, selectPrincipalThreeLeg, selectPrincipalThreeLegFromRow } from "./threeLegSelection.js";
+import { bindBalancedComboAdmission, contractColumnMarketLabel } from "./b9AdmissionDisplay.js";
+import { describePrincipalAdmission, formatNoAdmissiblePrimaryRefusal, resolvePrincipalLegMarketState, selectPrincipalThreeLeg, selectPrincipalThreeLegFromRow } from "./threeLegSelection.js";
 import {
   SCAN_DATA_STATUS,
   applyIbkrProvenanceOverlay,
@@ -2118,6 +2119,7 @@ function FaceplateStrikeColumn({
   subtitle = null,
   allowAnnualizedFallback = true,
   footerContent = null,
+  marketLabel = null,
 }) {
   if (!strikeData) {
     return (
@@ -2283,7 +2285,7 @@ function FaceplateStrikeColumn({
       </div>
 
       <div className="mt-auto rounded-[7px] border border-[#172637] bg-[#06111b]/95 px-3 py-3 text-sm text-slate-200 shadow-[inset_0_1px_0_rgba(255,255,255,0.035)]">
-        <p className={cn("mb-2 text-sm font-semibold", accent)}>Marché live</p>
+        <p className={cn("mb-2 text-sm font-semibold", accent)}>{marketLabel || "Marché live"}</p>
         <div className="grid grid-cols-[auto_1fr_auto_1fr] gap-x-2 gap-y-2">
           <span className="text-slate-400">Bid</span>
           <span className="font-semibold tabular-nums text-white">{formatMoneyOrDash(strikeData.bid)}</span>
@@ -2387,6 +2389,7 @@ function BalancedFaceplateStrikeColumn({
       selectedGrade={selectedGrade}
       portfolioBadges={vm.selectedForBalanced === true ? [vm.badgeLabel ?? "Portefeuille BALANCED"] : []}
       allowAnnualizedFallback={false}
+      marketLabel={vm.comboAdmission?.provenanceLabel || null}
       footerContent={diag ? (
         <details className="border-t border-violet-900/60 px-3 py-2 text-xs text-slate-300">
           <summary className="cursor-pointer font-medium text-[#c76bff] hover:text-violet-200">
@@ -2420,10 +2423,30 @@ function BalancedFaceplateStrikeColumn({
                 : "n/d"} · statut {vm.yieldBandStatus ?? "n/d"}
             </p>
             <p>
-              Exécution {vm.executionEligible ? "admissible" : "non admissible"} · pool Combinaisons capital{" "}
-              {vm.includedInBalancedPool ? "oui" : "non"} · optimiseur{" "}
-              {vm.selectedByOptimizer ? "sélectionné" : `non retenu (${vm.notSelectedReason ?? "n/d"})`}
+              {vm.comboAdmission?.displayedContractLabel
+                ? `${vm.comboAdmission.displayedContractLabel} · `
+                : ""}
+              Critères locaux {vm.comboAdmission?.locallyInteresting ? "intéressants" : "non retenus"}
+              {vm.comboAdmission?.provenanceLabel ? ` · ${vm.comboAdmission.provenanceLabel}` : ""}
+              {" · "}Exécution {vm.comboAdmission?.executionLabel ?? "non établie"}
+              {" · "}pool Combinaisons capital {vm.comboAdmission?.poolLabel ?? "non"}
+              {" · "}optimiseur {vm.comboAdmission?.optimizerLabel ?? "non évalué"}
+              {vm.comboAdmission?.motif ? ` · motif ${vm.comboAdmission.motif}` : ""}
             </p>
+            {vm.comboAdmission?.distinctContract ? (
+              <p>
+                {vm.comboAdmission.distinctContract.heading}
+                {vm.comboAdmission.distinctContract.provenanceLabel
+                  ? ` · ${vm.comboAdmission.distinctContract.provenanceLabel}`
+                  : ""}
+                {` · Exécution ${vm.comboAdmission.distinctContract.executionLabel}`}
+                {` · pool Combinaisons capital ${vm.comboAdmission.distinctContract.poolLabel}`}
+                {` · optimiseur ${vm.comboAdmission.distinctContract.optimizerLabel}`}
+                {vm.comboAdmission.distinctContract.motif
+                  ? ` · motif ${vm.comboAdmission.distinctContract.motif}`
+                  : ""}
+              </p>
+            ) : null}
           </div>
         </details>
       ) : null}
@@ -3489,6 +3512,7 @@ function FaceplateStrikeOpportunities({ item }) {
               isScanRecommended={isSafeScanRecommended}
               selectedGrade={isSafeScanRecommended ? scanRecommendationGrade : null}
               portfolioBadges={isInSafePortfolio ? ["Portefeuille SAFE"] : []}
+              marketLabel={contractColumnMarketLabel(item, "SAFE")}
             />
           </div>
         )}
@@ -3513,6 +3537,7 @@ function FaceplateStrikeOpportunities({ item }) {
               isScanRecommended={isAggressiveScanRecommended}
               selectedGrade={isAggressiveScanRecommended ? scanRecommendationGrade : null}
               portfolioBadges={isInAggressivePortfolio ? ["Portefeuille AGRESSIF"] : []}
+              marketLabel={contractColumnMarketLabel(item, "AGGRESSIVE")}
             />
           </div>
         )}
@@ -6295,7 +6320,7 @@ function getCreamQualityBucket(card, { modeFilter = "all" } = {}) {
   });
   const described = principal.topExecutableEligible
     ? null
-    : describePrincipalAdmission(principal.admission, card?.actionability);
+    : describePrincipalAdmission(principal.admission, card?.actionability, card?.ibkrValidation);
   if (described?.bucket === "watchOnly") {
     return { bucket: "watchOnly", label: described.label, reasons: described.reasons };
   }
@@ -8917,6 +8942,7 @@ function DetailModal({ item, seasonalityEntry = null, scanSession, validityClock
       indicative,
       indicativeWarning: indicative ? item.actionability?.indicativeWarning || closedMarketIndicativeWarning(scanSession) : null,
       reason: actionable ? null : resolveRowActionabilityReason(item, scanSession, validityClockMs),
+      financialMotifs: resolveNyRegularSession(validityClockMs) == null,
       atMs: validityClockMs,
     },
   };
@@ -14322,34 +14348,64 @@ export default function Dashboard() {
   );
 
   const displayComboCandidateRows = useMemo(
-    () =>
-      comboCandidateRows.map((item) => {
+    () => {
+      const engineSymbols = new Set(
+        (comboEngineRows || [])
+          .map((row) => String(row?.ticker || "").trim().toUpperCase())
+          .filter(Boolean),
+      );
+      return comboCandidateRows.map((item) => {
         const balancedCardViewModel = resolveBalancedCardViewModel({
           candidate: item,
           usableCapital: Number(capital),
           portfolioSelection: portfolioSelectionByTicker,
         });
+        const ticker = String(item?.ticker || "").trim().toUpperCase();
         const actionable = isRowActionableForSession(item, actionableSessionId, validityClockMs);
         const indicative = isRowIndicativeForClosedMarket(item, scanSession, validityClockMs);
+        const actionability = {
+          actionable,
+          indicative,
+          indicativeWarning: indicative ? closedMarketIndicativeWarning(scanSession) : null,
+          reason: actionable ? null : resolveRowActionabilityReason(item, scanSession, validityClockMs),
+          financialMotifs: closedMarketIndicative,
+          sessionId: scanSession?.id ?? null,
+          atMs: validityClockMs,
+        };
+        const comboAdmission = bindBalancedComboAdmission({
+          viewModel: balancedCardViewModel,
+          actionability,
+          inEngine: engineSymbols.has(ticker),
+          combos,
+          validation: item?.ibkrValidation ?? null,
+          engineRow: (comboEngineRows || []).find(
+            (row) => String(row?.ticker || "").trim().toUpperCase() === ticker,
+          ) ?? null,
+          usableCapital: Number(capital) * (Number(maxCapitalPct) / 100),
+          ticker,
+          displayedSourceLeg: balancedCardViewModel?.source === "BALANCED_FALLBACK_AGGRESSIVE"
+            ? item?.aggressiveStrike
+            : balancedCardViewModel?.source === "BALANCED_FALLBACK_SAFE"
+              ? item?.safeStrike
+              : null,
+        });
+        if (comboAdmission.motif === "no_admissible_primary_contract") {
+          comboAdmission.motif = formatNoAdmissiblePrimaryRefusal(item?.ibkrValidation, actionability)
+            ?? comboAdmission.motif;
+        }
         return enrichCandidateRowForDisplay(
           {
             ...item,
-            balancedCardViewModel,
+            balancedCardViewModel: { ...balancedCardViewModel, comboAdmission },
             capitalComboBucketMode: balancedCardViewModel.available ? "BALANCED" : item.capitalComboBucketMode ?? null,
             balancedLegSource: balancedCardViewModel.source ?? item.balancedLegSource ?? null,
-            actionability: {
-              actionable,
-              indicative,
-              indicativeWarning: indicative ? closedMarketIndicativeWarning(scanSession) : null,
-              reason: actionable ? null : resolveRowActionabilityReason(item, scanSession, validityClockMs),
-              sessionId: scanSession?.id ?? null,
-              atMs: validityClockMs,
-            },
+            actionability,
           },
           portfolioSelectionByTicker,
         );
-      }),
-    [comboCandidateRows, capital, portfolioSelectionByTicker, actionableSessionId, scanSession, validityClockMs],
+      });
+    },
+    [comboCandidateRows, comboEngineRows, combos, capital, maxCapitalPct, portfolioSelectionByTicker, actionableSessionId, scanSession, validityClockMs],
   );
 
   // Lignes visibles du tableau : recherche + filtre Mode (UI seulement, voir

@@ -291,28 +291,111 @@ function emptySelection(exclusions, admission = null) {
   };
 }
 
+const OBSERVED_REASON_LABELS = Object.freeze({
+  quote_live_unconfirmed: "cotation live non confirmée",
+  quote_delayed: "cotation différée",
+  quote_frozen: "cotation gelée",
+  quote_delayed_frozen: "cotation différée gelée",
+  quote_unknown: "type de cotation inconnu",
+  bid_invalid: "bid absent ou invalide",
+  ask_invalid: "ask absent ou invalide",
+  book_crossed: "carnet croisé",
+  quote_evidence_missing: "preuve de cotation absente",
+  quote_subscription_unproven: "souscription non prouvée",
+  quote_live_regime_unproven: "régime live non prouvé",
+  quote_bid_event_unproven: "bid non prouvé pour cette souscription",
+  quote_ask_event_unproven: "ask non prouvé pour cette souscription",
+  contract_missing: "contrat absent",
+  premium_not_contract_bid: "prime différente du bid",
+  spread_incoherent: "spread incohérent",
+  spread_not_computable: "spread non calculable",
+});
+
+const CONTRACT_MODE_LABELS = Object.freeze({
+  SAFE: "SAFE",
+  AGGRESSIVE: "AGRESSIF",
+  BALANCED: "BALANCED",
+});
+
+function labelObservedReason(code) {
+  const text = String(code ?? "").trim();
+  if (!text) return "motif inconnu";
+  const bare = text.startsWith("contract:") ? text.slice("contract:".length) : text;
+  return OBSERVED_REASON_LABELS[bare] ?? bare;
+}
+
+function usesFinancialContractReasons(actionability) {
+  return actionability?.indicative === true || actionability?.financialMotifs === true;
+}
+
+function firstObservedContractReason(reasons) {
+  if (!Array.isArray(reasons)) return null;
+  for (const reason of reasons) {
+    if (reason == null || reason === "") continue;
+    const text = String(reason);
+    if (text === "no_admissible_primary_contract") continue;
+    return text.startsWith("contract:") ? text.slice("contract:".length) : text;
+  }
+  return null;
+}
+
+function observedContractRefusals(validation, actionability) {
+  const financial = usesFinancialContractReasons(actionability);
+  const contracts = validation?.contracts ?? {};
+  const out = [];
+  for (const mode of ["SAFE", "AGGRESSIVE"]) {
+    const contract = contracts[mode];
+    if (!contract || typeof contract !== "object") continue;
+    const admissible = financial ? contract.financiallyAdmissible === true : contract.admissible === true;
+    if (admissible) continue;
+    const code = firstObservedContractReason(financial ? contract.financialReasons : contract.reasons);
+    if (code) out.push({ mode, code });
+  }
+  return out;
+}
+
+/** Phrase du motif principal et des sous-motifs déjà produits par le validateur. */
+export function formatNoAdmissiblePrimaryRefusal(validation, actionability = null) {
+  const refusals = observedContractRefusals(validation, actionability);
+  if (!refusals.length) return null;
+  const parts = refusals.map((row) => `${CONTRACT_MODE_LABELS[row.mode] ?? row.mode} : ${labelObservedReason(row.code)}`);
+  return `Aucun contrat principal admissible — ${parts.join(" — ")}`;
+}
+
 /**
  * Motif de surveillance aligné sur la décision réelle.
  * Les libellés de session reprennent le texte déjà affiché par le Lot B.
  */
-export function describePrincipalAdmission(admission, actionability = null) {
+export function describePrincipalAdmission(admission, actionability = null, validation = null) {
   if (!admission?.code) return null;
   const mode = admission.mode || "principal";
   const prefix = admission.noneAdmissible && admission.consideredCount > 1
     ? ["Aucun contrat principal admissible"]
     : [];
   if (admission.code === "SESSION_VALIDATION_INSUFFICIENT") {
+    const detail = admission.detail ?? actionability?.reason ?? "motif inconnu";
+    const precise = detail === "no_admissible_primary_contract"
+      ? formatNoAdmissiblePrimaryRefusal(validation, actionability)
+      : null;
     return {
       bucket: "watchOnly",
       label: "Non actionnable — validation IBKR requise",
-      reasons: [...prefix, `non validé IBKR : ${admission.detail ?? actionability?.reason ?? "motif inconnu"}`],
+      reasons: precise ? [precise] : [...prefix, `non validé IBKR : ${detail}`],
     };
   }
   if (admission.code === "CONTRACT_NOT_ADMISSIBLE") {
+    const others = admission.consideredCount > 1
+      ? observedContractRefusals(validation, actionability)
+        .filter((row) => row.mode !== mode && row.code !== (admission.detail ?? null))
+      : [];
+    const reasons = [...prefix, `contrat ${mode} non admissible : ${admission.detail ?? "contrat_non_admissible"}`];
+    for (const row of others) {
+      reasons.push(`contrat ${CONTRACT_MODE_LABELS[row.mode] ?? row.mode} non admissible : ${row.code}`);
+    }
     return {
       bucket: "watchOnly",
       label: "Non actionnable — contrat principal non validé IBKR",
-      reasons: [...prefix, `contrat ${mode} non admissible : ${admission.detail ?? "contrat_non_admissible"}`],
+      reasons,
     };
   }
   const labels = {

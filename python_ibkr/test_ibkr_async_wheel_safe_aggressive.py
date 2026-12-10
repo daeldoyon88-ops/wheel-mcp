@@ -507,6 +507,8 @@ class _LotbQuoteObserver:
         self.requested_type = None
         self.generation = 0
         self.sequence = 0
+        self.session_id = 0
+        self.counters = {"issued": 0, "reused": 0, "keptPending": 0, "cancelled": 0}
         self.start_ticker = wrapper.startTicker
         self.end_ticker = wrapper.endTicker
         self.price_size_tick = wrapper.priceSizeTick
@@ -524,10 +526,16 @@ class _LotbQuoteObserver:
             except Exception:
                 pass
             self.generation += 1
+            self.counters["issued"] = int(self.counters.get("issued", 0)) + 1
+            try:
+                ticker._lotbGeneration = self.generation
+            except Exception:
+                pass
             _LOTB_SUBSCRIPTIONS[ticker] = {
                 "observer": ref(self),
                 "reqId": reqId,
                 "generation": self.generation,
+                "sessionId": self.session_id,
                 "startedAt": _lotb_utc_now_iso(),
                 "contract": _lotb_contract_identity(contract),
                 "marketDataTypeRequested": self.requested_type,
@@ -540,6 +548,7 @@ class _LotbQuoteObserver:
     def end(self, ticker, tickType):
         req_id = self.end_ticker(ticker, tickType)
         if tickType == "mktData" and req_id:
+            self.counters["cancelled"] = int(self.counters.get("cancelled", 0)) + 1
             _LOTB_SUBSCRIPTIONS.pop(ticker, None)
         return req_id
 
@@ -606,6 +615,9 @@ def _lotb_begin_quote_window(ib, state: dict, requested_type=None) -> None:
     try:
         state["lotbQuoteWindowStartedAt"] = _lotb_utc_now_iso()
         state["lotbObserverInstalled"] = _lotb_install_market_data_type_observer(ib, requested_type)
+        observer = _safe_attr(_safe_attr(ib, "wrapper"), "_lotbQuoteObserver")
+        if observer is not None:
+            observer.session_id = int(getattr(observer, "session_id", 0)) + 1
     except Exception:
         pass
 
@@ -1080,7 +1092,158 @@ def has_valid_option_quote(ticker) -> bool:
     return mid > 0
 
 
+# LOTB-EVIDENCE-BEGIN
+def _lotb_same_price(left, right) -> bool:
+    if left is None or right is None:
+        return left is None and right is None
+    try:
+        return math.isclose(float(left), float(right), rel_tol=0.0, abs_tol=1e-9)
+    except (TypeError, ValueError):
+        return False
+
+
+def _lotb_required_event_fields(ticker, validator):
+    """Champs dont la preuve doit venir de la souscription courante.
+
+    Le carnet déjà présent sur un Ticker partagé ne suffit pas.
+    """
+    if validator is has_valid_underlying_quote:
+        bid = _finite_number(_safe_attr(ticker, "bid"))
+        ask = _finite_number(_safe_attr(ticker, "ask"))
+        last = _finite_number(_safe_attr(ticker, "last"))
+        close = _finite_number(_safe_attr(ticker, "close"))
+        market_price = _extract_market_price(ticker)
+        source = _lotb_underlying_price_source(bid, ask, last, close, market_price)
+        if source == "marketPrice":
+            mapped = _lotb_underlying_price_input(ticker, source, bid, ask, last, market_price)
+            if mapped == "mid":
+                return ("bid", "ask")
+            if mapped == "last":
+                return ("last",)
+            return None
+        if source == "last":
+            return ("last",)
+        if source == "mid":
+            return ("bid", "ask")
+        if source == "close":
+            return ("close",)
+        return None
+    return ("bid", "ask")
+
+
+def _lotb_events_prove_quote(ticker, record, validator) -> bool:
+    """Vrai seulement si le validateur passe ET si ses champs sont des événements de ce dossier."""
+    try:
+        if not validator(ticker):
+            return False
+    except Exception:
+        return False
+    fields = _lotb_required_event_fields(ticker, validator)
+    if not fields:
+        return False
+    prices = record.get("prices") or {}
+    for field in fields:
+        event = prices.get(field)
+        if not isinstance(event, dict):
+            return False
+        if not _lotb_same_price(event.get("price"), _json_number(_safe_attr(ticker, field))):
+            return False
+    return True
+
+
+def _lotb_record_is_current(ib, ticker, record, contract=None) -> bool:
+    """Souscription encore active, même session, même génération, même contrat."""
+    if ticker is None or not isinstance(record, dict):
+        return False
+    observer_ref = record.get("observer")
+    observer = observer_ref() if callable(observer_ref) else None
+    current = _safe_attr(_safe_attr(ib, "wrapper"), "_lotbQuoteObserver")
+    if observer is None or current is None or observer is not current:
+        return False
+    if record.get("sessionId") != getattr(observer, "session_id", None):
+        return False
+    if observer.active(record.get("reqId"))[0] is not ticker:
+        return False
+    generation = record.get("generation")
+    if not isinstance(generation, int) or generation <= 0:
+        return False
+    if generation != getattr(ticker, "_lotbGeneration", None):
+        return False
+    if contract is not None:
+        identity = _lotb_contract_identity(contract)
+        if record.get("contract") != identity:
+            return False
+        con_id = identity.get("conId")
+        if not isinstance(con_id, int) or con_id <= 0:
+            return False
+    return True
+
+
+def _lotb_lookup_ticker(ib, contract):
+    tickers = _safe_attr(_safe_attr(ib, "wrapper"), "tickers")
+    if not isinstance(tickers, dict):
+        return None
+    try:
+        return tickers.get(hash(contract))
+    except Exception:
+        return None
+
+
+def _lotb_prepare_subscription(ib, contract, validator):
+    """Réutilise la souscription vivante du même contrat, ou demande une nouvelle.
+
+    Retour ``(ticker, "reused"|"kept")`` si aucun nouvel ``reqMktData`` ne doit partir.
+    ``reused`` : les événements de cette génération satisfont déjà le contrôle existant.
+    ``kept`` : la souscription est active, mais sa preuve n'est pas encore suffisante.
+    Les anciennes valeurs du Ticker ne sont jamais recopiées vers un nouveau reqId.
+    """
+    observer = _safe_attr(_safe_attr(ib, "wrapper"), "_lotbQuoteObserver")
+    if observer is None:
+        return None, "new"
+    ticker = _lotb_lookup_ticker(ib, contract)
+    record = _LOTB_SUBSCRIPTIONS.get(ticker) if ticker is not None else None
+    if not _lotb_record_is_current(ib, ticker, record, contract):
+        return None, "new"
+    kind = "reused" if _lotb_events_prove_quote(ticker, record, validator) else "kept"
+    key = "reused" if kind == "reused" else "keptPending"
+    observer.counters[key] = int(observer.counters.get(key, 0)) + 1
+    return ticker, kind
+
+
+def _lotb_wait_ready(ib, ticker, validator) -> bool:
+    observer = _safe_attr(_safe_attr(ib, "wrapper"), "_lotbQuoteObserver")
+    try:
+        valid = bool(validator(ticker))
+    except Exception:
+        return False
+    if observer is None:
+        return valid
+    record = _LOTB_SUBSCRIPTIONS.get(ticker)
+    if not _lotb_record_is_current(ib, ticker, record, None):
+        return False
+    return _lotb_events_prove_quote(ticker, record, validator)
+
+
+def _lotb_wait_for_subscription_events(ib, tickers, validator, timeout_s, poll_ms=100) -> bool:
+    valid_tickers = [tk for tk in list(tickers or []) if tk is not None]
+    if not valid_tickers:
+        return True
+    deadline = time.monotonic() + max(0.0, float(timeout_s or 0))
+    poll_s = max(0.05, float(poll_ms) / 1000.0)
+    while True:
+        try:
+            if all(_lotb_wait_ready(ib, tk, validator) for tk in valid_tickers):
+                return True
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        ib.sleep(poll_s)
+# LOTB-EVIDENCE-END
 def wait_for_quotes(ib, tickers, validator, timeout_s, poll_ms=100) -> bool:
+    # LOTB-EVIDENCE-BEGIN
+    return _lotb_wait_for_subscription_events(ib, tickers, validator, timeout_s, poll_ms)
+    # LOTB-EVIDENCE-END
     valid_tickers = [tk for tk in list(tickers or []) if tk is not None]
     if not valid_tickers:
         return True
@@ -1334,6 +1497,11 @@ def main() -> int:
         "quickGateSavedApproxCalls": 0,
         "putCandidateContractsActuallyRequested": 0,
         "putQuotesAvoidedByQuickGate": 0,
+        # LOTB-EVIDENCE-BEGIN
+        "marketDataSubscriptionsIssued": 0,
+        "marketDataSubscriptionsReused": 0,
+        "marketDataSubscriptionsKeptPending": 0,
+        # LOTB-EVIDENCE-END
         # --- Descente progressive SAFE (voir IBKR_PROGRESSIVE_SAFE_SCAN) ---
         "progressiveSafeScanEnabled": False,
         "validPutContractsChecked": 0,
@@ -1376,6 +1544,17 @@ def main() -> int:
         return ib.qualifyContracts(contract)
 
     def _req_mkt_data(contract, option_kind=None):
+        # LOTB-EVIDENCE-BEGIN
+        validator = has_valid_underlying_quote if option_kind == "stock" else has_valid_option_quote
+        existing, disposition = _lotb_prepare_subscription(ib, contract, validator)
+        if existing is not None:
+            if disposition == "reused":
+                _metric_add("marketDataSubscriptionsReused")
+            else:
+                _metric_add("marketDataSubscriptionsKeptPending")
+            return existing
+        _metric_add("marketDataSubscriptionsIssued")
+        # LOTB-EVIDENCE-END
         if option_kind == "expected_move":
             _metric_add("expectedMoveOptionRequests")
             _metric_add("optionMarketDataRequests")

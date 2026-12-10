@@ -159,11 +159,24 @@ import {
   buildStrictWatchlistEmptyInfo,
   formatPoolSourceLabel,
   loadResearchExpandedPoolWithFallback,
-  readStoredPoolCapacity,
   readStoredPreIbkrPoolMode,
-  readStoredResearchExpandedLimit,
   resolvePreIbkrTickers,
 } from "./preIbkrPool.js";
+import {
+  LEGACY_PREFS_SNAPSHOT_KEY,
+  SCAN_DEPTH_MAX,
+  SCAN_DEPTH_MIN,
+  SCAN_DEPTH_MIGRATION_DISMISS_KEY,
+  SCAN_DEPTH_STORAGE_KEY,
+  buildLegacyPreferenceSnapshot,
+  commitScanDepthInput,
+  describeScanDepthMigration,
+  planScanCapacity,
+  readLegacyScanPreferences,
+  resolveScanDepthBoot,
+  resolveSessionBasins,
+  takeNextIbkrTransmission,
+} from "./scanDepthPlan.js";
 import {
   attemptSafeSpreadRescue,
   getActiveSpreadPctForSelectedMode,
@@ -3613,7 +3626,7 @@ function ScanCompactBadge({ label, value, tone = "default" }) {
 }
 
 // Patch 3A — chips éditables de la barre de scan (UI uniquement, states/handlers existants).
-function EditableScanInput({ label, value, onChange, type = "number", min, max, step, title, suffix, list, wrapperClassName = "", inputClassName = "w-full min-w-0 flex-1" }) {
+function EditableScanInput({ label, value, onChange, onBlur, type = "number", min, max, step, title, suffix, list, testId, wrapperClassName = "", inputClassName = "w-full min-w-0 flex-1" }) {
   return (
     <label
       title={title}
@@ -3627,7 +3640,9 @@ function EditableScanInput({ label, value, onChange, type = "number", min, max, 
         max={max}
         step={step}
         list={list}
+        data-testid={testId}
         onChange={onChange}
+        onBlur={onBlur}
         className={`${inputClassName} bg-transparent font-medium text-slate-100 outline-none`}
       />
       {suffix ? <span className="shrink-0 text-slate-500">{suffix}</span> : null}
@@ -7282,11 +7297,50 @@ function buildIbkrZeroKeptUserMessage(payload) {
 }
 
 /**
- * Explique filtered.length < scanMeta.kept (filtres UI, topN, expiration).
+ * Taille du bassin Research après déduplication et épinglage, avant le plafond de Scan Depth.
+ * Réutilise resolvePreIbkrTickers : pas un second mécanisme d'épinglage.
+ * @param {unknown} pool
+ */
+function countResolvedResearchBasin(pool) {
+  const raw = Array.isArray(pool) ? pool : [];
+  const ceiling = Math.max(1, raw.length + 4);
+  return resolvePreIbkrTickers({
+    watchlistTickers: [],
+    preIbkrPoolMode: "research_expanded",
+    researchExpandedPool: raw,
+    researchExpandedLimit: ceiling,
+    fallbackTickers: [],
+  }).tickers.length;
+}
+
+function formatScanCapacityDiagnostic(snap) {
+  const entries = [
+    ["Scan Depth demandé", snap?.scanDepthRequested],
+    ["bassin disponible", snap?.availableBasin],
+    ["bassin initial", snap?.initialBasin],
+    ["titres examinés par Yahoo", snap?.yahooExamined],
+    ["cible de survivants Yahoo", snap?.yahooSurvivorTarget],
+    ["survivants réels", snap?.yahooSurvivors],
+    ["titres transmis à IBKR", snap?.ibkrTransmitted],
+    ["titres retenus", snap?.ibkrRetained],
+  ];
+  const parts = [];
+  for (const [label, value] of entries) {
+    const number = Number(value);
+    if (!Number.isFinite(number)) continue;
+    parts.push(`${label} ${Math.trunc(number)}`);
+  }
+  return parts.join(" · ");
+}
+
+/**
+ * Explique filtered.length < scanMeta.kept (filtres UI, expiration) et la capacité Scan Depth.
  * @param {Record<string, unknown>} snap voir displaySnapshotRef
  */
 function computeFilteredVsKeptNote(snap) {
   if (!snap || typeof snap !== "object") return "—";
+  const capacity = formatScanCapacityDiagnostic(snap);
+  const withCapacity = (text) => (capacity ? `${text} · ${capacity}` : text);
   const filteredLength = Number(snap.filteredLength);
   const scanMetaKept = Number(snap.scanMetaKept);
   const backendCandidatesLength = snap.backendCandidatesLength;
@@ -7295,20 +7349,31 @@ function computeFilteredVsKeptNote(snap) {
   const filter = snap.filter;
   const topN = snap.topN;
   const dataSource = snap.dataSource;
-  if (!Number.isFinite(filteredLength) || !Number.isFinite(scanMetaKept)) return "données affichage incomplètes";
+  if (!Number.isFinite(filteredLength) || !Number.isFinite(scanMetaKept)) {
+    return withCapacity("données affichage incomplètes");
+  }
   if (filteredLength >= scanMetaKept) {
-    return "cartes affichées ≥ retenus IBKR (pas de perte vs compteur kept)";
+    return withCapacity("cartes affichées ≥ retenus IBKR (pas de perte vs compteur kept)");
   }
   const parts = [];
   const q = String(query ?? "").trim();
   if (q) parts.push(`recherche «${q}»`);
   if (filter && filter !== "all") parts.push(`filtre=${filter}`);
+  const survivorTarget = Number(snap.yahooSurvivorTarget);
   if (
+    Number.isFinite(survivorTarget) &&
+    Number.isFinite(Number(backendCandidatesLength)) &&
+    survivorTarget < Number(backendCandidatesLength)
+  ) {
+    parts.push(
+      `cible de survivants Yahoo ${survivorTarget} < ${backendCandidatesLength} entrée(s) liste primaire`
+    );
+  } else if (
     Number.isFinite(Number(backendCandidatesLength)) &&
     Number.isFinite(Number(topN)) &&
     Number(topN) < Number(backendCandidatesLength)
   ) {
-    parts.push(`topN=${topN} < ${backendCandidatesLength} entrée(s) liste primaire`);
+    parts.push(`plafond d'affichage ${topN} < ${backendCandidatesLength} entrée(s) liste primaire`);
   }
   if (
     Number.isFinite(Number(backendCandidatesLength)) &&
@@ -7323,7 +7388,7 @@ function computeFilteredVsKeptNote(snap) {
     parts.push("vérifier filtre validés / verdict ou recherche");
   }
   if (!parts.length) parts.push("tri, filtre UI ou rendu transitoire");
-  return `filtered (${filteredLength}) < kept (${scanMetaKept}) : ${parts.join(" · ")}`;
+  return withCapacity(`filtered (${filteredLength}) < kept (${scanMetaKept}) : ${parts.join(" · ")}`);
 }
 
 function logScanDisplayResult(scanId, displaySnapshotRef) {
@@ -13980,7 +14045,6 @@ export default function Dashboard() {
     };
   }, [expirationOptions, selectedExpiration]);
   const scanBlockedByClosedExpiration = Boolean(selectedExpirationClosedInfo?.blocked);
-  const [topN, setTopN] = useState(() => readStoredNumber("wheel.topYahooReturned", 55));
   const [capital, setCapital] = useState(25500);
   const [maxCapitalPct, setMaxCapitalPct] = useState(() =>
     readStoredNumber("wheel.maxCapitalPct", 100)
@@ -13991,9 +14055,6 @@ export default function Dashboard() {
 
   /** null = chargement initial ; tableau (éventuellement vide) = watchlist résolue. */
   const [watchlistTickers, setWatchlistTickers] = useState(null);
-  const [strictWatchlistLimit, setStrictWatchlistLimit] = useState(() =>
-    readStoredPoolCapacity(window.localStorage.getItem("wheel.strictWatchlistLimit"), 150)
-  );
   const [yahooScanCapacity, setYahooScanCapacity] = useState(null);
   const [watchlistLoading, setWatchlistLoading] = useState(true);
   const [watchlistSource, setWatchlistSource] = useState("loading");
@@ -14007,9 +14068,6 @@ export default function Dashboard() {
   );
   const [preIbkrPoolMode, setPreIbkrPoolMode] = useState(() =>
     readStoredPreIbkrPoolMode(window.localStorage.getItem("wheel.preIbkrPoolMode"))
-  );
-  const [researchExpandedLimit, setResearchExpandedLimit] = useState(() =>
-    readStoredResearchExpandedLimit(window.localStorage.getItem("wheel.researchExpandedLimit"))
   );
   const [researchExpandedEnabled, setResearchExpandedEnabled] = useState(() => {
     const raw = window.localStorage.getItem("wheel.researchExpandedEnabled");
@@ -14111,9 +14169,30 @@ export default function Dashboard() {
   const [ibkrDirectSentTickers, setIbkrDirectSentTickers] = useState([]);
   const [yahooScanTiming, setYahooScanTiming] = useState(null);
   const [autoIbkrDirectScan, setAutoIbkrDirectScan] = useState(true);
-  const [ibkrAutoMaxTickers, setIbkrAutoMaxTickers] = useState(() =>
-    readStoredNumber("wheel.ibkrAuditDepth", 50)
-  );
+  const [scanDepthBoot] = useState(() => {
+    try {
+      return resolveScanDepthBoot(window.localStorage);
+    } catch {
+      return resolveScanDepthBoot(null);
+    }
+  });
+  const [scanDepth, setScanDepth] = useState(scanDepthBoot.scanDepth);
+  const [dismissedMigrationId, setDismissedMigrationId] = useState(() => {
+    try {
+      return window.localStorage.getItem(SCAN_DEPTH_MIGRATION_DISMISS_KEY);
+    } catch {
+      return null;
+    }
+  });
+  const [scanDepthDraft, setScanDepthDraft] = useState(null);
+  const scanPlan = planScanCapacity(scanDepth);
+  const scanDepthMigration = describeScanDepthMigration(scanDepthBoot.migrationPrefs, { currentDepth: scanDepth });
+  const migrationNoticeVisible =
+    Boolean(scanDepthMigration.notice) && dismissedMigrationId !== scanDepthMigration.fingerprint;
+  const ibkrAutoMaxTickers = scanPlan.ibkrMax;
+  const strictWatchlistLimit = scanPlan.strictInitial;
+  const researchExpandedLimit = scanPlan.researchInitial;
+  const topN = scanPlan.yahooSurvivorTarget;
   const [ibkrAutoClientIdStart] = useState("500");
   const [autoJournalPop, setAutoJournalPop] = useState(() => readStoredAutoJournalMode());
   const [refreshStage, setRefreshStage] = useState("");
@@ -14227,10 +14306,7 @@ export default function Dashboard() {
         ? snapshotCandidates
         : backendCandidates;
 
-    const limitedSource =
-      dataSource === "ibkr_direct"
-        ? source
-        : source.slice(0, topN);
+    const limitedSource = dataSource === "snapshot" ? source.slice(0, topN) : source;
 
     return limitedSource.map((item, index) => ({
       ...item,
@@ -14442,6 +14518,17 @@ export default function Dashboard() {
       bLen && selectedExpiration
         ? bc.filter((c) => candidateRowMatchesSelectedExpiration(c, selectedExpiration)).length
         : null;
+    const capacityPlan = planScanCapacity(scanDepth);
+    const availableResearch = countResolvedResearchBasin(researchExpandedPool);
+    const basins = resolveSessionBasins({
+      plan: capacityPlan,
+      poolMode: preIbkrPoolMode,
+      availableStrict: Array.isArray(watchlistTickers) ? watchlistTickers.length : 0,
+      availableResearch,
+      availableFallback: FALLBACK_TICKERS.length,
+      bankSize: null,
+    });
+    const ibkrRows = Array.isArray(ibkrDirectResult?.shortlist) ? ibkrDirectResult.shortlist : [];
     displaySnapshotRef.current = {
       filteredLength: filtered.length,
       scanMetaKept: scanMeta.kept,
@@ -14453,6 +14540,16 @@ export default function Dashboard() {
       backendCandidatesLength: bLen,
       backendMatchingExpirationCount: matchingExp,
       dataSource,
+      scanDepthRequested: capacityPlan?.scanDepth ?? null,
+      availableBasin: basins?.availableBasin ?? null,
+      initialBasin: basins?.initialBasin ?? null,
+      yahooExamined: Number.isFinite(Number(yahooScanMeta?.scanned))
+        ? Number(yahooScanMeta.scanned)
+        : basins?.yahooExamine ?? null,
+      yahooSurvivorTarget: capacityPlan?.yahooSurvivorTarget ?? null,
+      yahooSurvivors: Number.isFinite(Number(yahooScanMeta?.kept)) ? Number(yahooScanMeta.kept) : null,
+      ibkrTransmitted: Array.isArray(ibkrDirectSentTickers) ? ibkrDirectSentTickers.length : 0,
+      ibkrRetained: Number.isFinite(Number(ibkrDirectResult?.kept)) ? Number(ibkrDirectResult.kept) : ibkrRows.length,
     };
   }, [
     filtered,
@@ -14463,6 +14560,13 @@ export default function Dashboard() {
     topN,
     backendCandidates,
     dataSource,
+    scanDepth,
+    preIbkrPoolMode,
+    watchlistTickers,
+    researchExpandedPool,
+    yahooScanMeta,
+    ibkrDirectSentTickers,
+    ibkrDirectResult,
   ]);
 
   const ibkrBatchTickers = useMemo(
@@ -14534,8 +14638,18 @@ export default function Dashboard() {
     [watchlistTickers, preIbkrPoolMode, researchExpandedPool, researchExpandedLimit]
   );
 
-  const poolScanLimit = preIbkrPoolMode === "strict_watchlist"
-    ? strictWatchlistLimit : preIbkrPoolMode === "research_expanded" ? researchExpandedLimit : 400;
+  const scanBasins = resolveSessionBasins({
+    plan: scanPlan,
+    poolMode: preIbkrPoolMode,
+    availableStrict: Array.isArray(watchlistTickers) ? watchlistTickers.length : 0,
+    availableResearch: countResolvedResearchBasin(researchExpandedPool),
+    availableFallback: FALLBACK_TICKERS.length,
+    bankSize:
+      researchExpandedStats?.universeSourceCount ??
+      watchlistStats?.universeAfterCategoryCount ??
+      null,
+  });
+  const poolScanLimit = scanBasins.yahooExamine;
   const _rawWatchlist = resolvedPreIbkrPool.tickers;
   const cryptoRemovedFromPreIbkrPool = resolvedPreIbkrPool.cryptoRemovedFromPool ?? [];
   const tickersForScan = _rawWatchlist.filter((t) => !isCryptoDigitalAssetBlocked(t));
@@ -15974,13 +16088,39 @@ export default function Dashboard() {
         // Lot B (B1/B6) : transport lié à la session (lots bruts consignés, arrêt si la session est
         // remplacée, réponse assainie par les verdicts du lot : shortlist = retenus confirmés parmi
         // les symboles transmis). La boucle ci-dessous est inchangée.
-        const callIbkrDirectScan = createSessionBoundIbkrCaller({
+        const sessionBoundIbkrCall = createSessionBoundIbkrCaller({
           call: ibkrTransport,
           isSessionCurrent,
           batches,
           sessionId,
           expectedExpiration: expLocked,
         });
+        const transmittedToIbkr = new Set();
+        const callIbkrDirectScan = async (request) => {
+          const transmission = takeNextIbkrTransmission(request?.tickers, transmittedToIbkr, hardEvaluationCap);
+          if (transmission.unchanged) return sessionBoundIbkrCall(request);
+          if (!transmission.tickers.length) {
+            // Atteignable lorsqu'un lot ne contient que des symboles déjà transmis.
+            // Le repli évite un second envoi IBKR. Conservé : le retirer changerait ce cas.
+            return {
+              ok: true,
+              expiration: request?.expiration,
+              shortlist: [],
+              rejected: [],
+              errors: [],
+              warnings: [],
+              scanned: 0,
+              kept: 0,
+              returned: 0,
+            };
+          }
+          return sessionBoundIbkrCall({
+            ...request,
+            tickers: transmission.tickers,
+            maxTickers: transmission.tickers.length,
+            topN: transmission.tickers.length,
+          });
+        };
         let cursor = 0;
         while (cursor < hardEvaluationCap && retainedSymbols.size < desiredFinalKept) {
           const remainingToEvaluate = hardEvaluationCap - cursor;
@@ -16219,6 +16359,8 @@ export default function Dashboard() {
     const tickers = resolved.tickers;
     const poolSource = resolved.poolSource;
     const usedFallbackUltimate = resolved.usedFallbackUltimate;
+    const yahooExamineCap = Math.max(0, Math.min(tickers.length, Number(poolScanLimit) || 0));
+    const yahooTickers = tickers.slice(0, yahooExamineCap);
 
     // Lot B (B1/B2) — identité unique et paramètres effectifs figés au lancement. Les étapes
     // Yahoo et IBKR lisent ces paramètres ; une modification pendant le scan vaut pour le suivant.
@@ -16226,21 +16368,28 @@ export default function Dashboard() {
       kind: "auto",
       params: {
         expiration: selectedExpirationRef.current,
-        topN: Number(topN) || 0,
-        depthRequested: Number(ibkrAutoMaxTickers) || 0,
-        depth: Math.min(400, Math.max(10, Number(ibkrAutoMaxTickers) || 20)),
+        topN: scanPlan.yahooSurvivorTarget,
+        depthRequested: scanPlan.ibkrMax,
+        depth: scanPlan.ibkrMax,
+        scanDepth: scanPlan.scanDepth,
+        yahooSurvivorTarget: scanPlan.yahooSurvivorTarget,
+        initialBasin: scanBasins.initialBasin,
+        availableBasin: scanBasins.availableBasin,
+        yahooExamine: scanBasins.yahooExamine,
+        ibkrMax: scanPlan.ibkrMax,
+        bankSize: scanBasins.bankSize,
         poolMode: preIbkrPoolMode,
         poolSource,
-        poolScanLimit,
+        poolScanLimit: yahooExamineCap,
         strictWatchlistLimit,
         researchExpandedLimit,
-        tickerCount: Array.isArray(tickers) ? tickers.length : 0,
+        tickerCount: yahooTickers.length,
         usedFallbackUltimate,
         runIbkr: shouldRunAutoIbkr,
         ibkrClientIdStart: Number(ibkrAutoClientIdStart),
         // Valeurs brutes figées, relues telles quelles par le bloc plafond IBKR (inchangé).
         frozenIbkrConfig: {
-          ibkrAutoMaxTickers: ibkrAutoMaxTickers ?? null,
+          ibkrAutoMaxTickers: scanPlan.ibkrMax,
           ibkrAutoClientIdStart: ibkrAutoClientIdStart ?? null,
         },
         autoJournalPop,
@@ -16329,9 +16478,9 @@ export default function Dashboard() {
       ibkrAutoSkipReason: "",
     }));
 
-    if (!Array.isArray(tickers) || tickers.length === 0) {
+    if (!Array.isArray(tickers) || tickers.length === 0 || yahooTickers.length === 0) {
       console.log("[SCAN_DEBUG] scan_cancelled_reason", "no_tickers_to_scan");
-      const noTickerMsg = "Aucun ticker disponible pour lancer le scan.";
+      const noTickerMsg = "Bassin vide : aucun titre disponible pour lancer le scan.";
       setScanError(noTickerMsg);
       setBackendCandidates(null);
       setDataSource("snapshot");
@@ -16384,7 +16533,7 @@ export default function Dashboard() {
       payload = await callScanShortlist({
         expiration: lockedExpiration,
         topN: params.topN,
-        tickers,
+        tickers: yahooTickers,
         maxTickers: params.poolScanLimit,
         sort: "quality",
       });
@@ -16794,16 +16943,21 @@ export default function Dashboard() {
   // Lot B : la table technique est enregistrée par session à la réception Yahoo ; plus de
   // mémorisation à chaque rendu (qui mélangeait sessions et lignes déjà fusionnées IBKR).
 
-  const handleReloadResearchExpandedPool = useCallback(async () => {
+  const researchLoadedLimitRef = useRef(0);
+  const researchFilterSeenRef = useRef(null);
+  const researchLoadSeqRef = useRef(0);
+  const loadResearchPool = useCallback(async (limit) => {
+    const seq = ++researchLoadSeqRef.current;
     setResearchExpandedPoolSource("loading");
     setResearchExpandedPoolError("");
     try {
       const result = await loadResearchExpandedPoolWithFallback({
-        limit: researchExpandedLimit,
+        limit,
         maxPrice: researchExpandedMaxPrice,
         includeAboveMaxPrice: researchExpandedIncludeAboveMaxPrice,
         flagUnreliable: researchExpandedFlagUnreliable,
       });
+      if (seq !== researchLoadSeqRef.current) return;
       setResearchExpandedPool(Array.isArray(result.pool) ? result.pool : []);
       setResearchExpandedStats(result.stats ?? null);
       setResearchExpandedPoolSource(result.source ?? "backend");
@@ -16811,17 +16965,21 @@ export default function Dashboard() {
         setResearchExpandedPoolError(result.error || "Pool research : secours statique utilisé.");
       }
     } catch (err) {
+      if (seq !== researchLoadSeqRef.current) return;
       setResearchExpandedPool([]);
       setResearchExpandedStats(null);
       setResearchExpandedPoolSource("error");
       setResearchExpandedPoolError(String(err?.message || err || "Pool research indisponible"));
     }
   }, [
-    researchExpandedLimit,
     researchExpandedMaxPrice,
     researchExpandedIncludeAboveMaxPrice,
     researchExpandedFlagUnreliable,
   ]);
+  const handleReloadResearchExpandedPool = useCallback(async () => {
+    researchLoadedLimitRef.current = researchExpandedLimit;
+    await loadResearchPool(researchExpandedLimit);
+  }, [loadResearchPool, researchExpandedLimit]);
 
   const handleRebuildWatchlist = useCallback(async () => {
     setWatchlistLoading(true);
@@ -17400,8 +17558,27 @@ export default function Dashboard() {
   }, []);
 
   useEffect(() => {
-    void handleReloadResearchExpandedPool();
-  }, [handleReloadResearchExpandedPool]);
+    const filterKey = `${researchExpandedMaxPrice ?? ""}|${researchExpandedIncludeAboveMaxPrice}|${researchExpandedFlagUnreliable}`;
+    const initial = researchLoadedLimitRef.current === 0;
+    const filtersChanged = researchFilterSeenRef.current !== null && researchFilterSeenRef.current !== filterKey;
+    const availableResearch = countResolvedResearchBasin(researchExpandedPool);
+    const needsLargerResearchBasin =
+      preIbkrPoolMode === "research_expanded" &&
+      researchExpandedLimit > researchLoadedLimitRef.current &&
+      availableResearch < researchExpandedLimit;
+    researchFilterSeenRef.current = filterKey;
+    if (!initial && !filtersChanged && !needsLargerResearchBasin) return;
+    researchLoadedLimitRef.current = researchExpandedLimit;
+    void loadResearchPool(researchExpandedLimit);
+  }, [
+    preIbkrPoolMode,
+    researchExpandedLimit,
+    researchExpandedPool,
+    researchExpandedMaxPrice,
+    researchExpandedIncludeAboveMaxPrice,
+    researchExpandedFlagUnreliable,
+    loadResearchPool,
+  ]);
 
   useEffect(() => {
     try {
@@ -17418,19 +17595,25 @@ export default function Dashboard() {
 
   useEffect(() => {
     try {
-      window.localStorage.setItem("wheel.strictWatchlistLimit", String(strictWatchlistLimit));
+      if (window.localStorage.getItem(LEGACY_PREFS_SNAPSHOT_KEY) == null) {
+        const prefs = readLegacyScanPreferences(window.localStorage);
+        window.localStorage.setItem(
+          LEGACY_PREFS_SNAPSHOT_KEY,
+          JSON.stringify(buildLegacyPreferenceSnapshot(prefs))
+        );
+      }
     } catch {
       /* quota / private mode */
     }
-  }, [strictWatchlistLimit]);
+  }, []);
 
   useEffect(() => {
     try {
-      window.localStorage.setItem("wheel.researchExpandedLimit", String(researchExpandedLimit));
+      window.localStorage.setItem(SCAN_DEPTH_STORAGE_KEY, String(scanDepth));
     } catch {
       /* quota / private mode */
     }
-  }, [researchExpandedLimit]);
+  }, [scanDepth]);
 
   useEffect(() => {
     try {
@@ -17492,16 +17675,7 @@ export default function Dashboard() {
     if (handleRefreshShortlistRef.current) {
       handleRefreshShortlistRef.current({ runIbkr: false });
     }
-  }, [watchlistLoading, selectedExpiration, topN]);
-
-  useEffect(() => {
-    window.localStorage.setItem("wheel.topYahooReturned", String(topN));
-  }, [topN]);
-
-  useEffect(() => {
-    const clamped = Math.min(400, Math.max(10, Number(ibkrAutoMaxTickers) || 20));
-    window.localStorage.setItem("wheel.ibkrAuditDepth", String(clamped));
-  }, [ibkrAutoMaxTickers]);
+  }, [watchlistLoading, selectedExpiration]);
 
   useEffect(() => {
     window.localStorage.setItem("wheel.autoJournalPop", String(autoJournalPop));
@@ -18782,14 +18956,21 @@ export default function Dashboard() {
             </EditableScanSelect>
 
             <EditableScanInput
-              label="Depth"
-              value={ibkrAutoMaxTickers}
-              onChange={(e) => setIbkrAutoMaxTickers(Math.min(400, Number(e.target.value || 0)))}
-              min={1}
-              max={400}
+              label="Scan Depth"
+              value={scanDepthDraft ?? scanDepth}
+              onChange={(e) => {
+                const next = commitScanDepthInput(e.target.value, scanDepth);
+                if (next.accepted) setScanDepth(next.depth);
+                setScanDepthDraft(next.draft);
+              }}
+              onBlur={() => setScanDepthDraft(null)}
+              min={SCAN_DEPTH_MIN}
+              max={SCAN_DEPTH_MAX}
+              step={1}
               list="scan-depth-suggestions"
-              wrapperClassName="w-[105px] shrink-0"
-              title="IBKR Audit Depth — nombre de tickers audités via IBKR."
+              testId="scan-depth-input"
+              wrapperClassName="w-[132px] shrink-0"
+              title="Scan Depth : cible et plafond de titres uniques transmis à IBKR pour la session automatique. Entier de 10 à 400. Ne lance pas de scan."
             />
             <datalist id="scan-depth-suggestions">
               <option value="10" />
@@ -18816,19 +18997,6 @@ export default function Dashboard() {
               <option value="fallback_65">Fallback</option>
             </EditableScanSelect>
 
-            {preIbkrPoolMode === "strict_watchlist" && (
-              <EditableScanInput
-                label="Strict max"
-                value={strictWatchlistLimit}
-                onChange={(e) => setStrictWatchlistLimit(readStoredPoolCapacity(e.target.value, 150))}
-                min={1}
-                max={400}
-                list="scan-depth-suggestions"
-                wrapperClassName="w-[105px] shrink-0"
-                title="Maximum du pool Strict et de titres à examiner (défaut 150). Rebuild watchlist applique la nouvelle taille du pool."
-              />
-            )}
-
             <EditableScanSelect
               label="OTM"
               value={String(watchlistOtmProbePct)}
@@ -18842,16 +19010,6 @@ export default function Dashboard() {
                 </option>
               ))}
             </EditableScanSelect>
-
-            <EditableScanInput
-              label="Yahoo"
-              value={topN}
-              onChange={(e) => setTopN(Math.min(400, Number(e.target.value || 1)))}
-              min={1}
-              max={400}
-              wrapperClassName="w-[105px] shrink-0"
-              title="Limite Yahoo — nombre maximal de candidats Yahoo gardés avant test IBKR."
-            />
 
             {refreshStage ? (
               <ScanCompactBadge label="État" value={refreshStage} />
@@ -18914,7 +19072,7 @@ export default function Dashboard() {
                     ) : null}
                     {watchlistTickers?.length === 0 && preIbkrPoolMode === "fallback_65" ? (
                       <p className="text-amber-300">
-                        ⚠ Watchlist vide — utilisation fallback 65. IBKR Audit Depth ne pourra pas dépasser ~65.
+                        ⚠ Watchlist vide — secours Fallback. Scan Depth ne peut pas dépasser les {FALLBACK_TICKERS.length} titres disponibles.
                       </p>
                     ) : null}
                     {otmRebuildRequired && otmRebuildRequiredMessage ? (
@@ -18977,8 +19135,42 @@ export default function Dashboard() {
                 {yahooScanCapacity.poolInsufficient ? " · pool insuffisant" : ""}
               </span>
             )}
+            <span className="text-[#46607e]">·</span>
+            <span data-testid="scan-depth-plan" className="text-[#91a8c4]">
+              IBKR {ibkrAutoMaxTickers} · bassin Strict {strictWatchlistLimit} · bassin Research {researchExpandedLimit} · survivants Yahoo {topN}
+            </span>
+            {migrationNoticeVisible ? (
+              <span data-testid="scan-depth-migration" className="inline-flex items-center gap-1 text-amber-200">
+                <span>{scanDepthMigration.notice}</span>
+                <button
+                  type="button"
+                  data-testid="scan-depth-migration-dismiss"
+                  className="rounded border border-amber-700/60 px-1 py-0 text-[10px] text-amber-100"
+                  onClick={() => {
+                    const id = scanDepthMigration.fingerprint;
+                    if (!id) return;
+                    setDismissedMigrationId(id);
+                    try {
+                      window.localStorage.setItem(SCAN_DEPTH_MIGRATION_DISMISS_KEY, id);
+                    } catch {
+                      /* quota / private mode */
+                    }
+                  }}
+                >
+                  Fermer
+                </button>
+              </span>
+            ) : null}
+            {preIbkrPoolMode === "strict_watchlist" &&
+            Array.isArray(watchlistTickers) &&
+            watchlistTickers.length > 0 &&
+            watchlistTickers.length < strictWatchlistLimit ? (
+              <span className="text-amber-200">
+                Bassin Strict disponible {watchlistTickers.length}, inférieur au bassin initial {strictWatchlistLimit}.
+              </span>
+            ) : null}
             {preIbkrPoolMode === "strict_watchlist" && watchlistStats?.limitApplied !== strictWatchlistLimit && (
-              <span className="text-amber-200">Strict max modifié — Rebuild watchlist requis.</span>
+              <span className="text-amber-200">Bassin Strict modifié — Rebuild watchlist requis.</span>
             )}
             {lastScanPoolStale ? (
               <span className="inline-flex items-center rounded-full border border-amber-700/60 bg-amber-950/40 px-1.5 py-0.5 font-medium text-amber-200">
@@ -18990,15 +19182,6 @@ export default function Dashboard() {
           {/* Patch 3A — contrôles research conservés, visibles seulement en mode Research Expanded. */}
           {preIbkrPoolMode === "research_expanded" && (
             <div className="mt-2 flex flex-wrap items-center gap-2">
-              <EditableScanInput
-                label="Research limit"
-                value={researchExpandedLimit}
-                onChange={(e) => setResearchExpandedLimit(readStoredResearchExpandedLimit(e.target.value))}
-                min={1}
-                max={400}
-                list="scan-depth-suggestions"
-                title="Maximum du pool Research et de titres à examiner (défaut 200)."
-              />
               <Button
                 type="button"
                 variant="outline"
@@ -19009,11 +19192,18 @@ export default function Dashboard() {
                 Recharger pool research
               </Button>
               <span className="text-xs text-slate-500">
-                Pool research chargé :{" "}
+                Bassin initial {researchExpandedLimit}. Bassin disponible : {countResolvedResearchBasin(researchExpandedPool)}. Pool chargé :{" "}
                 {researchExpandedPoolSource === "loading"
                   ? "…"
-                  : `${researchExpandedPool.length} tickers (${researchExpandedPoolSource})`}
+                  : `${researchExpandedPool.length} (${researchExpandedPoolSource})`}
               </span>
+              {countResolvedResearchBasin(researchExpandedPool) === 0 ? (
+                <span className="text-xs text-amber-200">Bassin vide : aucun titre Research à examiner.</span>
+              ) : countResolvedResearchBasin(researchExpandedPool) < researchExpandedLimit ? (
+                <span className="text-xs text-amber-200">
+                  Bassin disponible {countResolvedResearchBasin(researchExpandedPool)}, inférieur au bassin initial {researchExpandedLimit}.
+                </span>
+              ) : null}
               {researchExpandedPoolError ? (
                 <span className="text-xs text-amber-300">{researchExpandedPoolError}</span>
               ) : null}

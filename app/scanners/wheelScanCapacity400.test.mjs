@@ -11,6 +11,7 @@ import {
   readStoredPoolCapacity, readStoredResearchExpandedLimit,
   callResearchExpandedPool, loadResearchExpandedPoolWithFallback,
 } from "../../wheel-dashboard/src/preIbkrPool.js";
+import { commitScanDepthInput, planScanCapacity } from "../../wheel-dashboard/src/scanDepthPlan.js";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const scannerPath = path.join(root, "app/scanners/wheelScanner.js");
@@ -172,36 +173,58 @@ function persistenceEffect(key, context) {
 }
 
 for (const size of sizes) {
-  test(`${size}: actual JSX controls, localStorage, Strict build and Yahoo/Research transport`, async () => {
-    const storage = new Map(); let strict = 150, research = 200;
-    evaluateUiControl("Strict max", { strictWatchlistLimit: strict, setStrictWatchlistLimit: v => { strict = v; } }).props.onChange({ target: { value: String(size) } });
-    evaluateUiControl("Research limit", { researchExpandedLimit: research, setResearchExpandedLimit: v => { research = v; } }).props.onChange({ target: { value: String(size) } });
-    assert.equal(strict, size); assert.equal(research, size);
-    const window = { localStorage: { setItem: (k, v) => storage.set(k, v) } };
-    persistenceEffect("wheel.strictWatchlistLimit", { window, strictWatchlistLimit: strict });
-    persistenceEffect("wheel.researchExpandedLimit", { window, researchExpandedLimit: research });
-    assert.equal(readStoredPoolCapacity(storage.get("wheel.strictWatchlistLimit")), size);
-    assert.equal(readStoredResearchExpandedLimit(storage.get("wheel.researchExpandedLimit")), size);
+  test(`${size}: Scan Depth plan, localStorage and Yahoo/Research transport stay within 400`, async () => {
+    const depth = Math.min(400, Math.max(10, size));
+    const plan = planScanCapacity(depth);
+    assert.equal(plan.ibkrMax, depth);
+    assert.ok(plan.strictInitial <= 400 && plan.researchInitial <= 400 && plan.yahooSurvivorTarget <= 400);
+    let committed = 50;
+    let draft = null;
+    const control = evaluateUiControl("Scan Depth", {
+      scanDepth: committed,
+      scanDepthDraft: draft,
+      setScanDepth: (value) => { committed = value; },
+      setScanDepthDraft: (value) => { draft = value; },
+      commitScanDepthInput,
+      SCAN_DEPTH_MIN: 10,
+      SCAN_DEPTH_MAX: 400,
+    });
+    control.props.onChange({ target: { value: String(depth) } });
+    assert.equal(committed, depth);
+    control.props.onChange({ target: { value: "" } });
+    assert.equal(committed, depth);
+    assert.notEqual(committed, 0);
+    const storage = new Map();
+    const window = { localStorage: { setItem: (k, v) => storage.set(k, v), getItem: (k) => storage.get(k) ?? null } };
+    const at = ui.indexOf("setItem(SCAN_DEPTH_STORAGE_KEY");
+    const start = ui.lastIndexOf("  useEffect(() => {", at);
+    const end = ui.indexOf("\n  }, [", at);
+    const code = ui.slice(start + "  useEffect(() => {".length, end);
+    vm.runInNewContext(code, { window, scanDepth: depth, SCAN_DEPTH_STORAGE_KEY: "wheel.ibkrAuditDepth" });
+    assert.equal(storage.get("wheel.ibkrAuditDepth"), String(depth));
+    assert.equal(storage.has("wheel.strictWatchlistLimit"), false);
+    assert.equal(storage.has("wheel.researchExpandedLimit"), false);
+    assert.equal(storage.has("wheel.topYahooReturned"), false);
     const bodyLine = ui.match(/const body = \{ \.\.\.DEFAULT_BUILD_WATCHLIST_BODY, limit: strictWatchlistLimit[^\n]+/)[0];
-    const body = vm.runInNewContext(`${bodyLine}\nbody`, { DEFAULT_BUILD_WATCHLIST_BODY: { limit: 150 }, strictWatchlistLimit: strict, watchlistOtmProbePct: 5 });
-    assert.equal(body.limit, size);
+    const body = vm.runInNewContext(`${bodyLine}\nbody`, { DEFAULT_BUILD_WATCHLIST_BODY: { limit: 150 }, strictWatchlistLimit: plan.strictInitial, watchlistOtmProbePct: 5 });
+    assert.equal(body.limit, plan.strictInitial);
     const begin = ui.indexOf("async function callScanShortlist(");
     const fn = ui.slice(begin, ui.indexOf("\nfunction buildAutoJournalStrikePayload", begin));
     let request;
     const call = vm.runInNewContext(`${fn}\ncallScanShortlist`, { API_BASE: "http://offline.invalid", fetch: async (url, options) => { request = JSON.parse(options.body); return { ok: true, json: async () => ({ ok: true }) }; } });
-    await call({ expiration, tickers: symbols(size), topN: 55, maxTickers: size });
+    await call({ expiration, tickers: symbols(size), topN: plan.yahooSurvivorTarget, maxTickers: size });
     assert.equal(request.maxTickers, size); assert.equal(request.tickers.length, size);
+    assert.equal(request.topN, plan.yahooSurvivorTarget);
     const originalFetch = globalThis.fetch;
     try {
       globalThis.fetch = async (_url, options) => { request = JSON.parse(options.body); return { ok: true, json: async () => ({ ok: true, pool: symbols(size) }) }; };
-      await callResearchExpandedPool({ limit: size }); assert.equal(request.limit, size);
-      const pool = buildResearchExpandedPool({ limit: size });
-      assert.equal(pool.stats.limitApplied, size); assert.equal(pool.pool.length, size);
-      assert.equal(pool.poolSource, "research_expanded");
+      await callResearchExpandedPool({ limit: plan.researchInitial }); assert.equal(request.limit, plan.researchInitial);
+      const pool = buildResearchExpandedPool({ limit: Math.min(400, plan.researchInitial) });
+      assert.equal(pool.stats.limitApplied, Math.min(400, plan.researchInitial));
+      assert.equal(pool.pool.length, Math.min(400, plan.researchInitial));
       globalThis.fetch = async () => { throw new Error("fixture_offline"); };
-      const fallback = await loadResearchExpandedPoolWithFallback({ limit: size });
+      const fallback = await loadResearchExpandedPoolWithFallback({ limit: plan.researchInitial });
       assert.equal(fallback.source, "static_fallback"); assert.equal(fallback.usedStaticFallback, true);
-      assert.equal(fallback.stats.limitApplied, size);
     } finally { globalThis.fetch = originalFetch; }
   });
 }
@@ -210,8 +233,12 @@ test("existing defaults, invalid stored values and route side effects remain bou
   assert.equal(readStoredPoolCapacity(null), 150); assert.equal(readStoredResearchExpandedLimit(null), 200);
   assert.equal(buildResearchExpandedPool().stats.limitApplied, 200);
   for (const raw of ["", "bad", "401", "-1", "1.5"]) { assert.equal(readStoredPoolCapacity(raw), 150); assert.equal(readStoredResearchExpandedLimit(raw), 200); }
-  assert.match(ui, /readStoredNumber\("wheel\.topYahooReturned", 55\)/);
-  assert.match(ui, /readStoredNumber\("wheel\.ibkrAuditDepth", 50\)/);
+  assert.match(ui, /label="Scan Depth"/);
+  assert.doesNotMatch(ui, /label="Strict max"/);
+  assert.doesNotMatch(ui, /label="Research limit"/);
+  assert.doesNotMatch(ui, /label="Yahoo"/);
+  assert.doesNotMatch(ui, /label="Depth"/);
+  assert.match(ui, /planScanCapacity\(scanDepth\)/);
   assert.match(ui, /limit: 150,/);
   const route = server.slice(server.indexOf('app.post("/scan_shortlist"'), server.indexOf('app.get("/journal/wheel-validation"'));
   assert.equal((route.match(/await wheelScanner\.scanShortlistContinued\(/g) || []).length, 1);

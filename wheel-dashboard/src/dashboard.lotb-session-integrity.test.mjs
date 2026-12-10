@@ -3019,9 +3019,13 @@ test("N1 — fonctions financières protégées identiques à 68250b88 ; modules
     }
   }
   const selector = "wheel-dashboard/src/threeLegSelection.js";
-  const selectorCandidate = lf(fs.readFileSync(path.join(REPO_ROOT, selector), "utf8"))
-    .replace(/^export function resolveThreeLegR1Veto\(row, mode\) \{\n[\s\S]*?^\}\n\n/m, "");
-  assert.equal(sha(selectorCandidate), sha(readReferenceFile(selector)), "R1 : seul l'accès au veto existant a été ajouté");
+  const selectorNow = lf(fs.readFileSync(path.join(REPO_ROOT, selector), "utf8"));
+  const selectorBefore = readReferenceFile(selector);
+  for (const name of ["rowHasEarningsVeto", "vetoForMode", "evaluateLeg", "comparePrincipalLegs"]) {
+    assert.equal(sha(extractTopLevelFunction(selectorNow, name)), sha(extractTopLevelFunction(selectorBefore, name)), name);
+  }
+  assert.equal(selectorNow.includes("const TOP_MIN_POP_PCT = 85;"), true);
+  assert.equal(selectorNow.includes("const TOP_MAX_SPREAD_PCT = 20;"), true);
   const presentation = "wheel-dashboard/src/balancedModeUi.js";
   const currentPresentation = lf(fs.readFileSync(path.join(REPO_ROOT, presentation), "utf8"));
   const previousPresentation = readReferenceFile(presentation);

@@ -62,6 +62,16 @@ class SafeSpreadRescueTests(unittest.TestCase):
         self.assertEqual(rescued["strike"], 38.0)
         self.assertEqual(diag["safeRescueReason"], "no_acceptable_rescue_candidate")
 
+    def test_fraction_ibkr_explicite_sans_heuristique(self):
+        self.assertEqual(normalize_spread_pct_percent(0.0), 0.0)
+        self.assertAlmostEqual(normalize_spread_pct_percent(0.008), 0.8)
+        self.assertAlmostEqual(normalize_spread_pct_percent(0.80), 80.0)
+        self.assertAlmostEqual(normalize_spread_pct_percent(0.8001), 80.01)
+        self.assertAlmostEqual(normalize_spread_pct_percent(1.0), 100.0)
+        self.assertAlmostEqual(normalize_spread_pct_percent(1.2), 120.0)
+        self.assertIsNone(normalize_spread_pct_percent(None))
+        self.assertIsNone(normalize_spread_pct_percent("abc"))
+
 
 if __name__ == "__main__":
     unittest.main()

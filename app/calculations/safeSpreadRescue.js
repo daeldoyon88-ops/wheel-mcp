@@ -22,10 +22,21 @@ export const SAFE_SPREAD_ACCEPTABLE_PCT = 20;
 /** Rendement minimum SAFE (0,5 % par expiration). */
 export const SAFE_MIN_YIELD_PCT = 0.5;
 
-export function normalizeSpreadPctPercent(raw) {
+/**
+ * Pourcentage canonique : 0.8 = 0,8 % et 80 = 80 %.
+ * La provenance décide de l'unité. La grandeur du nombre ne décide jamais.
+ * - ibkr_raw_fraction : champ brut IBKR (ask − bid) / mid. 0,80 devient 80 %.
+ * - dashboard_percent, yahoo_percent, alreadyPercent : valeur déjà en pourcentage.
+ * - source absente : aucune conversion.
+ */
+export function normalizeSpreadPctPercent(raw, options = {}) {
+  if (raw == null) return null;
+  const { source, alreadyPercent } = options;
   const x = Number(raw);
   if (!Number.isFinite(x)) return null;
-  if (x >= 0 && x <= 1.0001) return x * 100;
+  if (alreadyPercent === true) return x;
+  if (source === "ibkr_raw_fraction") return x * 100;
+  if (source === "dashboard_percent" || source === "yahoo_percent") return x;
   return x;
 }
 
@@ -44,13 +55,13 @@ export function premiumYieldPctFromPut(put) {
 }
 
 export function isSafeRejectedForSpread(spreadPctRaw) {
-  const spreadPct = normalizeSpreadPctPercent(spreadPctRaw);
+  const spreadPct = normalizeSpreadPctPercent(spreadPctRaw, { alreadyPercent: true });
   if (spreadPct == null) return false;
   return spreadPct > SAFE_SPREAD_REJECT_PCT;
 }
 
 export function isSpreadAcceptable(spreadPctRaw) {
-  const spreadPct = normalizeSpreadPctPercent(spreadPctRaw);
+  const spreadPct = normalizeSpreadPctPercent(spreadPctRaw, { alreadyPercent: true });
   if (spreadPct == null) return false;
   return spreadPct >= 0 && spreadPct <= SAFE_SPREAD_ACCEPTABLE_PCT;
 }
@@ -113,7 +124,12 @@ function putSpreadPctFromBidAsk(put) {
 function putSpreadPct(put) {
   const fromBook = putSpreadPctFromBidAsk(put);
   if (fromBook != null) return fromBook;
-  const provided = normalizeSpreadPctPercent(put?.spreadPct ?? put?.liquidity?.spreadPct);
+  // liquidity.spreadPct du tableau est déjà en pourcentage.
+  // Le spreadPct seul, sur un put IBKR brut, est une fraction.
+  const provided =
+    put?.liquidity?.spreadPct != null
+      ? normalizeSpreadPctPercent(put.liquidity.spreadPct, { source: "dashboard_percent" })
+      : normalizeSpreadPctPercent(put?.spreadPct, { source: "ibkr_raw_fraction" });
   if (provided != null && provided < 0) return null;
   return provided;
 }
@@ -156,7 +172,7 @@ export function rankSafeRescueCandidate(put, ctx) {
   const strike = Number(put?.strike);
   const originalStrike = Number(ctx.originalStrike);
   const spreadAcceptable = isSpreadAcceptable(spreadPct);
-  const originalSpread = normalizeSpreadPctPercent(ctx.originalSpreadPct);
+  const originalSpread = normalizeSpreadPctPercent(ctx.originalSpreadPct, { alreadyPercent: true });
 
   const spreadTier = spreadAcceptable ? 0 : spreadPct != null && spreadPct <= 35 ? 1 : 2;
   const spreadValue = spreadPct ?? 999;
@@ -197,9 +213,10 @@ export function evaluateSafeRescueCandidates({
   spot = null,
 }) {
   const originalStrike = Number(originalSafeStrike?.strike ?? originalSafeStrike);
-  const originalSpread = normalizeSpreadPctPercent(
-    originalSpreadPct ?? originalSafeStrike?.spreadPct ?? originalSafeStrike?.liquidity?.spreadPct
-  );
+  const originalSpread =
+    originalSpreadPct != null
+      ? normalizeSpreadPctPercent(originalSpreadPct, { alreadyPercent: true })
+      : putSpreadPct(originalSafeStrike);
 
   const byStrike = new Map();
   for (const put of putCandidates || []) {
@@ -387,12 +404,14 @@ export function getActiveSpreadPctForSelectedMode({
     safeSpreadPct ??
       card?.safeStrike?.liquidity?.spreadPct ??
       card?.safeStrike?.spreadPct ??
-      card?.safeSpreadPct
+      card?.safeSpreadPct,
+    { source: "dashboard_percent" }
   );
   const agg = normalizeSpreadPctPercent(
     aggressiveSpreadPct ??
       card?.aggressiveStrike?.liquidity?.spreadPct ??
-      card?.aggressiveStrike?.spreadPct
+      card?.aggressiveStrike?.spreadPct,
+    { source: "dashboard_percent" }
   );
 
   let mode = String(selectedMode || "").trim().toUpperCase();
@@ -435,10 +454,12 @@ export function shouldGlobalSpreadReject(card, { extremeThresholdPct = 80 } = {}
   const safe = normalizeSpreadPctPercent(
     card?.safeStrike?.liquidity?.spreadPct ??
       card?.safeStrike?.spreadPct ??
-      card?.safeSpreadPct
+      card?.safeSpreadPct,
+    { source: "dashboard_percent" }
   );
   const agg = normalizeSpreadPctPercent(
-    card?.aggressiveStrike?.liquidity?.spreadPct ?? card?.aggressiveStrike?.spreadPct
+    card?.aggressiveStrike?.liquidity?.spreadPct ?? card?.aggressiveStrike?.spreadPct,
+    { source: "dashboard_percent" }
   );
   const active = getActiveSpreadPctForSelectedMode({
     safeSpreadPct: safe,

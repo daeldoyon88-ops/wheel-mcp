@@ -133,3 +133,40 @@ test("rejet global spread — BALANCED utilise jambe réellement retenue", () =>
   assert.equal(getActiveSpreadPctForSelectedMode({ card, selectedMode: "BALANCED" }), 15);
   assert.equal(shouldGlobalSpreadReject(card), false);
 });
+
+test("M1 — pourcentage déjà connu : 0,80 % reste 0,80 % et 80 % reste 80 %", () => {
+  const percents = [0, 0.1, 0.5, 0.79, 0.8, 0.9, 1, 1.01, 10, 15, 20, 20.01, 30, 35, 80, 80.01, 100];
+  for (const percent of percents) {
+    assert.equal(normalizeSpreadPctPercent(percent, { source: "dashboard_percent" }), percent);
+    assert.equal(normalizeSpreadPctPercent(percent, { source: "yahoo_percent" }), percent);
+    assert.equal(normalizeSpreadPctPercent(percent, { alreadyPercent: true }), percent);
+    const card = {
+      finalDisplayMode: "SAFE",
+      safeStrike: { liquidity: { spreadPct: percent }, weeklyYield: 0.6 },
+      aggressiveStrike: { liquidity: { spreadPct: percent }, weeklyYield: 0.6 },
+    };
+    assert.equal(getActiveSpreadPctForSelectedMode({ card }), percent);
+    assert.equal(shouldGlobalSpreadReject(card), percent > 80);
+  }
+  assert.equal(normalizeSpreadPctPercent(0.8, { source: "ibkr_raw_fraction" }), 80);
+  assert.equal(normalizeSpreadPctPercent(0.008, { source: "ibkr_raw_fraction" }), 0.8);
+  assert.equal(normalizeSpreadPctPercent(1, { source: "ibkr_raw_fraction" }), 100);
+  assert.equal(normalizeSpreadPctPercent(0.8001, { source: "ibkr_raw_fraction" }), 80.01);
+  for (const raw of [null, undefined, Number.NaN, "abc"]) {
+    assert.equal(normalizeSpreadPctPercent(raw, { source: "dashboard_percent" }), null);
+    assert.equal(shouldGlobalSpreadReject({ safeStrike: { spreadPct: raw } }), false);
+  }
+});
+
+test("M1 — fraction IBKR fusionnée en pourcentage n'est pas reconvertie", () => {
+  for (const fraction of [0, 0.001, 0.005, 0.0079, 0.008, 0.009, 0.01, 0.0101, 0.1, 0.15, 0.2, 0.2001, 0.3, 0.35, 0.8, 0.8001, 1]) {
+    const percent = fraction * 100;
+    const card = {
+      finalDisplayMode: "SAFE",
+      safeStrike: { liquidity: { spreadPct: percent }, spreadPct: fraction },
+      aggressiveStrike: { liquidity: { spreadPct: percent }, spreadPct: fraction },
+    };
+    assert.equal(getActiveSpreadPctForSelectedMode({ card }), percent);
+    assert.equal(shouldGlobalSpreadReject(card), percent > 80);
+  }
+});

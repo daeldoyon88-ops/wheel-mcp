@@ -9,7 +9,8 @@ import {
   getFinalDisplayRecommendation,
   resolveBalancedLegSelection,
 } from "./capitalComboPortfolio.js";
-import { selectPrincipalThreeLeg, selectPrincipalThreeLegFromRow } from "./threeLegSelection.js";
+import { describePrincipalAdmission, selectPrincipalThreeLeg, selectPrincipalThreeLegFromRow } from "./threeLegSelection.js";
+import { buildPrincipalSessionEvaluator, CLOSED_MARKET_PARTIAL_INDICATIVE_WARNING, contractKey } from "./scanSessionIntegrity.js";
 import { resolveBalancedCardViewModel, resolveDashboardModePresentation } from "./balancedModeUi.js";
 
 const EXPIRATION = "2026-07-31";
@@ -558,4 +559,437 @@ test("D2 — veto natif avant classement, raison explicite et identité du fallb
   const explicit = selectPrincipalThreeLeg({ safeLeg: candidate.safeStrike, aggressiveLeg: candidate.aggressiveStrike,
     earningsRisk: true, definitiveRejections: { AGGRESSIVE: "original_reason" } });
   assert.equal(explicit.exclusions.find(x => x.mode === "AGGRESSIVE").reasonCode, "original_reason");
+});
+
+function nativeOf(leg) {
+  return { source: BALANCED_LEG_SOURCES.NATIVE, selectedLeg: leg, reasonCode: "BALANCED_NATIVE_SELECTED" };
+}
+
+test("M2 — un AGGRESSIVE non admissible ne masque pas un SAFE admissible", () => {
+  const safe = makeLeg(68, 0.6, { spreadPct: 3.92, pop: 0.918, distancePct: -8 });
+  const aggressive = makeLeg(71, 1.2, { spreadPct: 1.98, pop: 0.822, distancePct: -6 });
+  const both = selectPrincipalThreeLeg({ safeLeg: safe, aggressiveLeg: aggressive });
+  assert.equal(both.finalDisplayMode, "SAFE");
+  assert.equal(both.topExecutableEligible, true);
+  assert.equal(both.strike, 68);
+  assert.equal(both.selectedLeg, safe);
+  assert.ok(both.popPct >= 85);
+  assert.ok(both.spreadPct <= 20);
+  const filtered = selectPrincipalThreeLeg({ safeLeg: safe, aggressiveLeg: aggressive, modeFilter: "AGGRESSIVE" });
+  assert.equal(filtered.finalDisplayMode, "AGGRESSIVE");
+  assert.equal(filtered.topExecutableEligible, false);
+  assert.equal(filtered.strike, 71);
+  assert.equal(filtered.selectedLeg, aggressive);
+  assert.deepEqual(describePrincipalAdmission(filtered.admission).reasons, ["POP insuffisante"]);
+});
+
+test("M2 — BALANCED ou SAFE invalide laisse l'autre jambe admissible", () => {
+  const safe = makeLeg(90, 0.7, { spreadPct: 8, pop: 0.92, distancePct: -8 });
+  const balancedBad = makeLeg(92, 0.8, { spreadPct: 4, pop: 0.82, distancePct: -7 });
+  const balancedGood = makeLeg(93, 0.85, { spreadPct: 5, pop: 0.91, distancePct: -7 });
+  const safeBad = makeLeg(90, 0.7, { spreadPct: 8, pop: 0.8, distancePct: -8 });
+  const fromSafe = selectPrincipalThreeLeg({ safeLeg: safe, balancedResolution: nativeOf(balancedBad) });
+  assert.equal(fromSafe.finalDisplayMode, "SAFE");
+  assert.equal(fromSafe.topExecutableEligible, true);
+  assert.equal(fromSafe.strike, 90);
+  const fromBalanced = selectPrincipalThreeLeg({ safeLeg: safeBad, balancedResolution: nativeOf(balancedGood) });
+  assert.equal(fromBalanced.finalDisplayMode, "BALANCED");
+  assert.equal(fromBalanced.topExecutableEligible, true);
+  assert.equal(fromBalanced.strike, 93);
+  assert.equal(fromBalanced.selectedLeg, balancedGood);
+});
+
+test("M2 — trois admissibles gardent l'ordre existant, trois non admissibles n'ont pas de Top", () => {
+  const safe = makeLeg(90, 0.7, { spreadPct: 8, pop: 0.9, distancePct: -8 });
+  const balanced = makeLeg(92, 0.8, { spreadPct: 4, pop: 0.91, distancePct: -8 });
+  const aggressive = makeLeg(95, 1.1, { spreadPct: 6, pop: 0.9, distancePct: -8 });
+  const best = selectPrincipalThreeLeg({ safeLeg: safe, aggressiveLeg: aggressive, balancedResolution: nativeOf(balanced) });
+  assert.equal(best.finalDisplayMode, "BALANCED");
+  assert.equal(best.strike, 92);
+  assert.equal(best.topExecutableEligible, true);
+  const tiedSafe = makeLeg(90, 0.7, { spreadPct: 8, pop: 0.9, distancePct: -8 });
+  const tiedAgg = makeLeg(90, 0.7, { spreadPct: 8, pop: 0.9, distancePct: -8 });
+  const tied = selectPrincipalThreeLeg({ safeLeg: tiedSafe, aggressiveLeg: tiedAgg });
+  assert.equal(tied.finalDisplayMode, "SAFE");
+  assert.equal(tied.topExecutableEligible, true);
+  const none = selectPrincipalThreeLeg({
+    safeLeg: makeLeg(90, 0.7, { spreadPct: 8, pop: 0.8 }),
+    aggressiveLeg: makeLeg(95, 1.1, { spreadPct: 4, pop: 0.82 }),
+    balancedResolution: nativeOf(makeLeg(92, 0.8, { spreadPct: 6, pop: 0.81 })),
+  });
+  assert.equal(none.topExecutableEligible, false);
+  assert.equal(none.finalDisplayMode, "AGGRESSIVE");
+  assert.equal(none.strike, 95);
+  assert.deepEqual(describePrincipalAdmission(none.admission).reasons, [
+    "Aucun contrat principal admissible",
+    "POP insuffisante",
+  ]);
+});
+
+test("M2 — veto individuel et veto sur toutes les jambes", () => {
+  const safe = makeLeg(90, 0.7, { spreadPct: 8, pop: 0.9 });
+  const aggressive = makeLeg(95, 1.2, { spreadPct: 4, pop: 0.92 });
+  const individual = selectPrincipalThreeLeg({
+    safeLeg: safe,
+    aggressiveLeg: aggressive,
+    definitiveRejections: { AGGRESSIVE: "fixture_veto" },
+  });
+  assert.equal(individual.finalDisplayMode, "SAFE");
+  assert.equal(individual.topExecutableEligible, true);
+  assert.equal(individual.exclusions.find((item) => item.mode === "AGGRESSIVE").reasonCode, "fixture_veto");
+  const global = selectPrincipalThreeLeg({
+    safeLeg: safe,
+    aggressiveLeg: aggressive,
+    balancedResolution: nativeOf(makeLeg(92, 0.8, { spreadPct: 5, pop: 0.9 })),
+    definitiveRejections: { SAFE: "safe_veto", BALANCED: "balanced_veto", AGGRESSIVE: "agg_veto" },
+  });
+  assert.equal(global.topExecutableEligible, false);
+  assert.ok(describePrincipalAdmission(global.admission).reasons.includes("Veto financier"));
+});
+
+test("M2 — filtre explicite, séance ouverte, séance fermée et scan indicatif", () => {
+  const closedAt = Date.UTC(2026, 11, 12, 18, 0, 0);
+  const openAt = Date.UTC(2026, 11, 9, 20, 0, 0);
+  const safe = makeLeg(68, 0.6, { spreadPct: 4, pop: 0.918, distancePct: -8 });
+  const aggressive = makeLeg(71, 1.1, { spreadPct: 2, pop: 0.891, distancePct: -6 });
+  const contractFor = (leg, extra = {}) => ({
+    conId: leg.conId,
+    strike: leg.strike,
+    bid: leg.bid,
+    ask: leg.ask,
+    premium: leg.premiumUsed,
+    admissible: true,
+    financiallyAdmissible: true,
+    validUntilMs: openAt + 3_600_000,
+    reasons: [],
+    financialReasons: [],
+    ...extra,
+  });
+  const baseValidation = {
+    validated: true,
+    financiallyEligible: true,
+    validUntilMs: openAt + 3_600_000,
+    provenance: { expiration: { value: "20261218" } },
+    contracts: {
+      SAFE: contractFor(safe),
+      AGGRESSIVE: contractFor(aggressive, {
+        admissible: false,
+        financiallyAdmissible: false,
+        reasons: ["ibkr_data_not_tradable", "contract_multiplier_mismatch"],
+        financialReasons: ["contract_multiplier_mismatch"],
+      }),
+    },
+    putCandidates: [],
+  };
+  const openRow = {
+    safeStrike: safe,
+    aggressiveStrike: aggressive,
+    ibkrValidation: baseValidation,
+    actionability: { actionable: true, indicative: false, atMs: openAt },
+  };
+  const open = selectPrincipalThreeLegFromRow(openRow, {
+    evaluateSessionLeg: buildPrincipalSessionEvaluator(openRow),
+  });
+  assert.equal(open.finalDisplayMode, "SAFE");
+  assert.equal(open.topExecutableEligible, true);
+  assert.equal(open.strike, safe.strike);
+  assert.equal(open.spreadPct, selectPrincipalThreeLeg({ safeLeg: safe }).spreadPct);
+  const aggressiveOnly = selectPrincipalThreeLegFromRow(openRow, {
+    modeFilter: "AGGRESSIVE",
+    evaluateSessionLeg: buildPrincipalSessionEvaluator(openRow),
+  });
+  assert.equal(aggressiveOnly.finalDisplayMode, "AGGRESSIVE");
+  assert.equal(aggressiveOnly.topExecutableEligible, false);
+  assert.equal(aggressiveOnly.strike, aggressive.strike);
+  assert.deepEqual(describePrincipalAdmission(aggressiveOnly.admission, openRow.actionability).reasons, [
+    "contrat AGGRESSIVE non admissible : ibkr_data_not_tradable",
+  ]);
+  const closedRow = {
+    ...openRow,
+    actionability: { actionable: false, indicative: true, reason: "ibkr_data_not_tradable", atMs: closedAt },
+  };
+  const closed = selectPrincipalThreeLegFromRow(closedRow, {
+    evaluateSessionLeg: buildPrincipalSessionEvaluator(closedRow),
+  });
+  assert.equal(closed.finalDisplayMode, "SAFE");
+  assert.equal(closed.topExecutableEligible, true);
+  const closedAggressive = selectPrincipalThreeLegFromRow(closedRow, {
+    modeFilter: "AGGRESSIVE",
+    evaluateSessionLeg: buildPrincipalSessionEvaluator(closedRow),
+  });
+  assert.equal(closedAggressive.topExecutableEligible, false);
+  assert.deepEqual(describePrincipalAdmission(closedAggressive.admission, closedRow.actionability).reasons, [
+    "contrat AGGRESSIVE non admissible : contract_multiplier_mismatch",
+  ]);
+  const blockedRow = {
+    safeStrike: safe,
+    actionability: { actionable: false, indicative: false, reason: "ibkr_failed", atMs: openAt },
+  };
+  const blocked = selectPrincipalThreeLegFromRow(blockedRow, {
+    evaluateSessionLeg: buildPrincipalSessionEvaluator(blockedRow),
+  });
+  assert.equal(blocked.topExecutableEligible, false);
+  assert.deepEqual(describePrincipalAdmission(blocked.admission, blockedRow.actionability).reasons, [
+    "non validé IBKR : ibkr_failed",
+  ]);
+});
+
+function assertSameContract(principal, presentation) {
+  assert.equal(presentation.mode, "BALANCED");
+  assert.equal(presentation.strike, principal.strike);
+  assert.equal(presentation.grade, principal.finalDisplayGrade);
+  assert.equal(presentation.premium, principal.selectedLeg.premiumUsed);
+  assert.ok(Math.abs(presentation.spreadPct - principal.spreadPct) < 1e-6);
+  assert.ok(Math.abs(presentation.popPct - principal.popPct) < 1e-6);
+  assert.ok(Math.abs(presentation.periodYieldPct - principal.periodYieldPct) < 1e-6);
+  assert.equal(presentation.legSource, principal.selectedLegSource);
+}
+
+test("M2 — filtre BALANCED juge le fallback SAFE affiché, sans remplacer la stratégie", () => {
+  const candidate = makeCandidate({
+    ticker: "SMCI",
+    price: 28,
+    safeStrike: 25.5,
+    aggressiveStrike: 26,
+    safeYield: 0.75,
+    aggressiveYield: 1.08,
+    safeSpreadPct: 8,
+    aggressiveSpreadPct: 8,
+    chain: [],
+  });
+  candidate.balancedCardViewModel = resolveBalancedCardViewModel({ candidate });
+  const scan = selectPrincipalThreeLegFromRow(candidate);
+  assert.equal(scan.finalDisplayMode, "AGGRESSIVE");
+  assert.equal(scan.topExecutableEligible, true);
+  assert.equal(
+    scan.exclusions.some((item) => item.mode === "BALANCED" && item.reasonCode === BALANCED_NATIVE_REASON_CODES.FALLBACK_SAFE),
+    true,
+  );
+
+  const balanced = selectPrincipalThreeLegFromRow(candidate, { modeFilter: "BALANCED" });
+  const view = resolveDashboardModePresentation(candidate, { modeFilter: "BALANCED" });
+  assert.equal(balanced.topExecutableEligible, true);
+  assert.equal(balanced.finalDisplayMode, "SAFE");
+  assert.equal(balanced.selectedLegSource, BALANCED_LEG_SOURCES.FALLBACK_SAFE);
+  assert.equal(balanced.selectedLeg, candidate.safeStrike);
+  assert.equal(balanced.strike, 25.5);
+  assert.notEqual(balanced.strike, scan.strike);
+  assert.equal(describePrincipalAdmission(balanced.admission), null);
+  assertSameContract(balanced, view);
+
+  const safe = selectPrincipalThreeLegFromRow(candidate, { modeFilter: "SAFE" });
+  const aggressive = selectPrincipalThreeLegFromRow(candidate, { modeFilter: "AGGRESSIVE" });
+  assert.equal(safe.topExecutableEligible, true);
+  assert.equal(safe.strike, 25.5);
+  assert.equal(aggressive.topExecutableEligible, true);
+  assert.equal(aggressive.finalDisplayMode, "AGGRESSIVE");
+  assert.equal(aggressive.strike, 26);
+  assert.equal(selectPrincipalThreeLegFromRow(candidate).finalDisplayMode, "AGGRESSIVE");
+});
+
+test("M2 — BALANCED native admissible ou non, sans substitution par un fallback", () => {
+  const admissible = makeCandidate({
+    safeStrike: 90,
+    aggressiveStrike: 100,
+    safeYield: 0.6,
+    aggressiveYield: 1.2,
+    safeSpreadPct: 8,
+    aggressiveSpreadPct: 8,
+    safePop: 0.92,
+    aggressivePop: 0.9,
+    chain: [makeLeg(95, 0.8, { spreadPct: 4, pop: 0.91, distancePct: -7 })],
+  });
+  const nativeTop = selectPrincipalThreeLegFromRow(admissible, { modeFilter: "BALANCED" });
+  assert.equal(nativeTop.finalDisplayMode, "BALANCED");
+  assert.equal(nativeTop.selectedLegSource, BALANCED_LEG_SOURCES.NATIVE);
+  assert.equal(nativeTop.topExecutableEligible, true);
+  assert.equal(nativeTop.strike, 95);
+  assert.equal(describePrincipalAdmission(nativeTop.admission), null);
+
+  const rejectedNative = makeCandidate({
+    safeStrike: 90,
+    aggressiveStrike: 100,
+    safeYield: 0.8,
+    aggressiveYield: 1.2,
+    safeSpreadPct: 4,
+    aggressiveSpreadPct: 4,
+    safePop: 0.92,
+    aggressivePop: 0.9,
+    chain: [makeLeg(95, 0.8, { spreadPct: 4, pop: 0.82, distancePct: -7 })],
+  });
+  const nativeWatch = selectPrincipalThreeLegFromRow(rejectedNative, { modeFilter: "BALANCED" });
+  const safeStill = selectPrincipalThreeLegFromRow(rejectedNative, { modeFilter: "SAFE" });
+  assert.equal(nativeWatch.finalDisplayMode, "BALANCED");
+  assert.equal(nativeWatch.strike, 95);
+  assert.equal(nativeWatch.topExecutableEligible, false);
+  assert.equal(safeStill.topExecutableEligible, true);
+  assert.equal(safeStill.strike, 90);
+  assert.deepEqual(describePrincipalAdmission(nativeWatch.admission).reasons, ["POP insuffisante"]);
+  assert.equal(describePrincipalAdmission(nativeWatch.admission).reasons.includes("Aucun contrat principal admissible"), false);
+});
+
+test("M2 — fallback non admissible garde le motif du contrat affiché", () => {
+  const lowPop = makeCandidate({
+    safeStrike: 68,
+    aggressiveStrike: 71,
+    safeYield: 0.8,
+    aggressiveYield: 1.2,
+    safeSpreadPct: 4,
+    aggressiveSpreadPct: 4,
+    safePop: 0.82,
+    aggressivePop: 0.92,
+    chain: [],
+  });
+  lowPop.balancedCardViewModel = resolveBalancedCardViewModel({ candidate: lowPop });
+  const balanced = selectPrincipalThreeLegFromRow(lowPop, { modeFilter: "BALANCED" });
+  const view = resolveDashboardModePresentation(lowPop, { modeFilter: "BALANCED" });
+  assert.equal(view.legSource, BALANCED_LEG_SOURCES.FALLBACK_SAFE);
+  assert.equal(balanced.finalDisplayMode, "SAFE");
+  assert.equal(balanced.selectedLeg, lowPop.safeStrike);
+  assert.equal(balanced.strike, 68);
+  assert.equal(balanced.topExecutableEligible, false);
+  assert.deepEqual(describePrincipalAdmission(balanced.admission).reasons, ["POP insuffisante"]);
+  assertSameContract(balanced, view);
+  const scan = selectPrincipalThreeLegFromRow(lowPop);
+  assert.equal(scan.finalDisplayMode, "AGGRESSIVE");
+  assert.equal(scan.topExecutableEligible, true);
+
+  const aggressiveFallback = makeCandidate({
+    safeStrike: 68,
+    aggressiveStrike: 71,
+    safeYield: 0.8,
+    aggressiveYield: 1.1,
+    safeSpreadPct: 25,
+    aggressiveSpreadPct: 4,
+    safePop: 0.92,
+    aggressivePop: 0.82,
+    chain: [],
+  });
+  const engine = resolveBalancedLegSelection({ candidate: aggressiveFallback });
+  assert.equal(engine.source, BALANCED_LEG_SOURCES.FALLBACK_AGGRESSIVE);
+  const aggressiveWatch = selectPrincipalThreeLegFromRow(aggressiveFallback, { modeFilter: "BALANCED" });
+  assert.equal(aggressiveWatch.finalDisplayMode, "AGGRESSIVE");
+  assert.equal(aggressiveWatch.selectedLegSource, BALANCED_LEG_SOURCES.FALLBACK_AGGRESSIVE);
+  assert.equal(aggressiveWatch.strike, 71);
+  assert.equal(aggressiveWatch.topExecutableEligible, false);
+  assert.deepEqual(describePrincipalAdmission(aggressiveWatch.admission).reasons, ["POP insuffisante"]);
+
+  const vetoed = selectPrincipalThreeLegFromRow(
+    { ...aggressiveFallback, earningsDaysUntil: 2, hasEarningsBeforeExpiration: true },
+    { modeFilter: "BALANCED" },
+  );
+  assert.equal(vetoed.finalDisplayMode, "AGGRESSIVE");
+  assert.equal(vetoed.strike, 71);
+  assert.equal(vetoed.topExecutableEligible, false);
+  assert.deepEqual(describePrincipalAdmission(vetoed.admission).reasons, ["Veto financier"]);
+});
+
+test("M2 — fallback SAFE : séance ouverte, marché fermé, session partielle et contrat refusé", () => {
+  const closedAt = Date.UTC(2026, 11, 12, 18, 0, 0);
+  const openAt = Date.UTC(2026, 11, 9, 20, 0, 0);
+  const safe = makeLeg(68, 0.8, { spreadPct: 4, pop: 0.9209, distancePct: -8 });
+  const aggressive = makeLeg(71, 1.1, { spreadPct: 4, pop: 0.82, distancePct: -6 });
+  const contractFor = (leg, extra = {}) => ({
+    conId: leg.conId,
+    strike: leg.strike,
+    bid: leg.bid,
+    ask: leg.ask,
+    premium: leg.premiumUsed,
+    admissible: true,
+    financiallyAdmissible: true,
+    validUntilMs: openAt + 3_600_000,
+    reasons: [],
+    financialReasons: [],
+    ...extra,
+  });
+  const validation = {
+    validated: true,
+    financiallyEligible: true,
+    validUntilMs: openAt + 3_600_000,
+    provenance: { expiration: { value: "20261218" } },
+    contracts: { SAFE: contractFor(safe), AGGRESSIVE: contractFor(aggressive) },
+    putCandidates: [],
+  };
+  const openRow = {
+    safeStrike: safe,
+    aggressiveStrike: aggressive,
+    ibkrValidation: validation,
+    actionability: { actionable: true, indicative: false, atMs: openAt },
+    balancedCardViewModel: { available: true, source: BALANCED_LEG_SOURCES.FALLBACK_SAFE, strike: safe.strike, conId: safe.conId },
+  };
+  const judge = (row) => selectPrincipalThreeLegFromRow(row, {
+    modeFilter: "BALANCED",
+    evaluateSessionLeg: buildPrincipalSessionEvaluator(row),
+  });
+  const open = judge(openRow);
+  assert.equal(open.topExecutableEligible, true);
+  assert.equal(open.finalDisplayMode, "SAFE");
+  assert.equal(open.selectedLeg, safe);
+  assert.equal(contractKey(open.selectedLeg), contractKey(validation.contracts.SAFE));
+  assert.equal(open.selectedLeg.bid, validation.contracts.SAFE.bid);
+  assert.equal(open.selectedLeg.ask, validation.contracts.SAFE.ask);
+  assert.equal(open.selectedLeg.premiumUsed, validation.contracts.SAFE.premium);
+  assert.equal(open.strike, 68);
+
+  const closedRow = {
+    ...openRow,
+    actionability: { actionable: false, indicative: true, reason: "ibkr_data_not_tradable", atMs: closedAt },
+  };
+  const closed = judge(closedRow);
+  assert.equal(closed.topExecutableEligible, true);
+  assert.equal(closed.selectedLeg, safe);
+  assert.equal(contractKey(closed.selectedLeg), contractKey(validation.contracts.SAFE));
+
+  const partialRow = {
+    ...openRow,
+    actionability: {
+      actionable: false,
+      indicative: true,
+      reason: "ibkr_symbol_timeouts",
+      indicativeWarning: CLOSED_MARKET_PARTIAL_INDICATIVE_WARNING,
+      atMs: closedAt,
+    },
+  };
+  const partial = judge(partialRow);
+  assert.equal(partial.topExecutableEligible, true);
+  assert.equal(partial.selectedLeg, safe);
+  assert.equal(partial.admission.code, null);
+  assert.equal(contractKey(partial.selectedLeg), contractKey(validation.contracts.SAFE));
+
+  const blockedRow = {
+    ...openRow,
+    actionability: { actionable: false, indicative: false, reason: "session_incomplete:ibkr_symbol_timeouts", atMs: closedAt },
+  };
+  const blocked = judge(blockedRow);
+  assert.equal(blocked.topExecutableEligible, false);
+  assert.equal(blocked.strike, 68);
+  assert.deepEqual(describePrincipalAdmission(blocked.admission, blockedRow.actionability).reasons, [
+    "non validé IBKR : session_incomplete:ibkr_symbol_timeouts",
+  ]);
+
+  const rejected = {
+    ...validation,
+    contracts: {
+      ...validation.contracts,
+      SAFE: contractFor(safe, {
+        admissible: false,
+        financiallyAdmissible: false,
+        reasons: ["contract_multiplier_mismatch"],
+        financialReasons: ["contract_multiplier_mismatch"],
+      }),
+    },
+  };
+  const rejectedRow = { ...openRow, ibkrValidation: rejected };
+  const invalid = judge(rejectedRow);
+  assert.equal(invalid.topExecutableEligible, false);
+  assert.equal(invalid.finalDisplayMode, "SAFE");
+  assert.equal(invalid.selectedLeg, safe);
+  assert.equal(contractKey(invalid.selectedLeg), contractKey(rejected.contracts.SAFE));
+  assert.deepEqual(describePrincipalAdmission(invalid.admission, rejectedRow.actionability).reasons, [
+    "contrat SAFE non admissible : contract_multiplier_mismatch",
+  ]);
+  assert.equal(
+    describePrincipalAdmission(invalid.admission).reasons.includes("Aucun contrat principal admissible"),
+    false,
+  );
 });

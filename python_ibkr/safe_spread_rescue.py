@@ -11,15 +11,17 @@ SAFE_MIN_YIELD_PCT = 0.5
 
 
 def normalize_spread_pct_percent(raw: float | None) -> float | None:
+    """Convertit le spreadPct brut IBKR, toujours une fraction (ask-bid)/mid.
+
+    0,80 devient 80 %. 0,008 devient 0,80 %. Aucune heuristique sur la grandeur.
+    """
     if raw is None:
         return None
     try:
         x = float(raw)
     except (TypeError, ValueError):
         return None
-    if x >= 0 and x <= 1.0001:
-        return x * 100.0
-    return x
+    return x * 100.0
 
 
 def premium_yield_pct(put: dict) -> float | None:

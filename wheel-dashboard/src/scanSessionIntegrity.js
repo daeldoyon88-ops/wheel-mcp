@@ -1483,6 +1483,49 @@ export function isContractFinanciallyEligibleNow(validation, mode, leg, nowMs = 
   );
 }
 
+/**
+ * Motif déjà calculé par le validateur commun quand le contrat n'est pas admissible.
+ * `indicative` lit financialReasons (hors séance). Sinon, les motifs temps réel.
+ */
+export function explainContractIneligibility(validation, mode, leg, nowMs = Date.now(), { indicative = false } = {}) {
+  const eligible = indicative
+    ? isContractFinanciallyEligibleNow(validation, mode, leg, nowMs)
+    : isContractAdmissibleNow(validation, mode, leg, nowMs);
+  if (eligible) return { eligible: true, reasons: [] };
+  const direct = mode === "BALANCED" ? null : validation?.contracts?.[mode] ?? null;
+  const pool = mode === "BALANCED" ? validation?.putCandidates ?? [] : [direct].filter(Boolean);
+  const key = contractKey(leg);
+  const match = pool.find(
+    (contract) => contract && contractKey(contract) === key && sameNumber(contract.strike, leg?.strike),
+  );
+  const source = match ?? direct;
+  const reasons = indicative ? source?.financialReasons : source?.reasons;
+  return { eligible: false, reasons: Array.isArray(reasons) ? reasons : [] };
+}
+
+/** Predicate de session pour le choix du contrat principal. Null s'il n'y a pas de barrière Lot B. */
+export function buildPrincipalSessionEvaluator(card) {
+  const actionability = card?.actionability;
+  if (!actionability || typeof actionability !== "object") return null;
+  const atMs = Number.isFinite(Number(actionability.atMs)) ? Number(actionability.atMs) : Date.now();
+  return (entry) => {
+    if (!entry?.leg) {
+      return { ok: false, reasonCode: "CONTRACT_NOT_ADMISSIBLE", detail: "contrat_non_admissible" };
+    }
+    if (actionability.actionable === true) {
+      const explained = explainContractIneligibility(card.ibkrValidation, entry.mode, entry.leg, atMs, { indicative: false });
+      if (explained.eligible) return true;
+      return { ok: false, reasonCode: "CONTRACT_NOT_ADMISSIBLE", detail: explained.reasons[0] ?? "contrat_non_admissible" };
+    }
+    if (actionability.indicative === true) {
+      const explained = explainContractIneligibility(card.ibkrValidation, entry.mode, entry.leg, atMs, { indicative: true });
+      if (explained.eligible) return true;
+      return { ok: false, reasonCode: "CONTRACT_NOT_ADMISSIBLE", detail: explained.reasons[0] ?? "contrat_non_admissible" };
+    }
+    return { ok: false, reasonCode: "SESSION_VALIDATION_INSUFFICIENT", detail: actionability.reason ?? "motif inconnu" };
+  };
+}
+
 function projectRowContracts(row, keepLeg, filterChain, projection) {
   const validation = row.ibkrValidation;
   const ibkrDirect = row.ibkrDirect && typeof row.ibkrDirect === "object" ? row.ibkrDirect : {};

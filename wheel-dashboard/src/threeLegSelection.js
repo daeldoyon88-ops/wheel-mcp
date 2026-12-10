@@ -227,7 +227,51 @@ function comparePrincipalLegs(left, right) {
   return (IDENTITY_ORDER[left.mode] ?? 9) - (IDENTITY_ORDER[right.mode] ?? 9);
 }
 
-function emptySelection(exclusions) {
+function normalizeModeFilter(modeFilter) {
+  const mode = String(modeFilter ?? "all").trim().toUpperCase();
+  if (mode === "SAFE" || mode === "BALANCED" || mode === "AGGRESSIVE") return mode;
+  return null;
+}
+
+/** Porte Top déjà utilisée pour le gagnant. Appliquée à chaque jambe avant le choix. */
+function topGateFailure(entry) {
+  if (entry?.veto === true) {
+    return { code: "FINANCIAL_VETO", detail: entry.reasonCode || "veto" };
+  }
+  if (entry?.spreadPct != null && Number.isFinite(entry.spreadPct) && (entry.spreadPct > TOP_MAX_SPREAD_PCT || entry.spreadPct < 0)) {
+    return { code: "SPREAD_ABOVE_TOP", detail: entry.spreadPct };
+  }
+  if (entry?.popKnown !== true || !(entry.popPct >= TOP_MIN_POP_PCT)) {
+    return { code: "POP_BELOW_TOP", detail: entry?.popKnown === true ? entry.popPct : null };
+  }
+  if (entry?.executable !== true || (entry.grade !== "A" && entry.grade !== "B")) {
+    return { code: "GRADE_NOT_ADMISSIBLE", detail: entry?.grade ?? null };
+  }
+  if (!(Number.isFinite(entry.spreadPct) && entry.spreadPct >= 0 && entry.spreadPct <= TOP_MAX_SPREAD_PCT)) {
+    return { code: "SPREAD_ABOVE_TOP", detail: entry?.spreadPct ?? null };
+  }
+  return null;
+}
+
+function sessionFailure(entry, evaluateSessionLeg) {
+  if (typeof evaluateSessionLeg !== "function") return null;
+  const result = evaluateSessionLeg(entry);
+  if (result === true || result?.ok === true) return null;
+  if (result && typeof result === "object") {
+    return { code: result.reasonCode || "CONTRACT_NOT_ADMISSIBLE", detail: result.detail ?? null };
+  }
+  return { code: "CONTRACT_NOT_ADMISSIBLE", detail: null };
+}
+
+function poolOf(entry) {
+  if (!entry) return "NONE";
+  if (entry.executable) return "EXECUTABLE";
+  if (entry.admissible && entry.grade === "WATCH") return "WATCH";
+  if (entry.admissible) return "SURVEILLANCE";
+  return "NONE";
+}
+
+function emptySelection(exclusions, admission = null) {
   return {
     finalDisplayMode: "REJECT",
     finalDisplayGrade: "REJECT",
@@ -243,12 +287,124 @@ function emptySelection(exclusions) {
     selectionPool: "NONE",
     legs: [],
     exclusions,
+    admission: admission ?? { noneAdmissible: true, code: "NONE_ADMISSIBLE", mode: null, detail: null, consideredCount: 0 },
   };
+}
+
+/**
+ * Motif de surveillance aligné sur la décision réelle.
+ * Les libellés de session reprennent le texte déjà affiché par le Lot B.
+ */
+export function describePrincipalAdmission(admission, actionability = null) {
+  if (!admission?.code) return null;
+  const mode = admission.mode || "principal";
+  const prefix = admission.noneAdmissible && admission.consideredCount > 1
+    ? ["Aucun contrat principal admissible"]
+    : [];
+  if (admission.code === "SESSION_VALIDATION_INSUFFICIENT") {
+    return {
+      bucket: "watchOnly",
+      label: "Non actionnable — validation IBKR requise",
+      reasons: [...prefix, `non validé IBKR : ${admission.detail ?? actionability?.reason ?? "motif inconnu"}`],
+    };
+  }
+  if (admission.code === "CONTRACT_NOT_ADMISSIBLE") {
+    return {
+      bucket: "watchOnly",
+      label: "Non actionnable — contrat principal non validé IBKR",
+      reasons: [...prefix, `contrat ${mode} non admissible : ${admission.detail ?? "contrat_non_admissible"}`],
+    };
+  }
+  const labels = {
+    SPREAD_ABOVE_TOP: "Spread supérieur au seuil du Top",
+    POP_BELOW_TOP: "POP insuffisante",
+    GRADE_NOT_ADMISSIBLE: "Grade non admissible",
+    FINANCIAL_VETO: "Veto financier",
+    NONE_ADMISSIBLE: "Aucun contrat principal admissible",
+  };
+  const specific = labels[admission.code] || "Aucun contrat principal admissible";
+  const reasons = admission.code === "NONE_ADMISSIBLE" ? ["Aucun contrat principal admissible"] : [...prefix, specific];
+  return { bucket: null, label: null, reasons };
+}
+
+function finiteStrike(leg) {
+  const strike = Number(leg?.strike);
+  return Number.isFinite(strike) ? strike : null;
+}
+
+function legFromBalancedViewModel(viewModel) {
+  if (finiteStrike(viewModel) == null) return null;
+  return {
+    strike: viewModel.strike,
+    bid: viewModel.bid ?? null,
+    ask: viewModel.ask ?? null,
+    mid: viewModel.mid ?? null,
+    premiumUsed: viewModel.premium ?? null,
+    weeklyYield: viewModel.periodYieldPct ?? null,
+    distancePct: viewModel.distancePct ?? null,
+    popProfitEstimated: viewModel.popDecimal ?? null,
+    spreadPct: viewModel.spreadPct ?? null,
+    volume: viewModel.volume ?? null,
+    openInterest: viewModel.openInterest ?? null,
+    liquidity: { spreadPct: viewModel.spreadPct ?? null },
+    optionSymbol: viewModel.optionSymbol ?? null,
+    conId: viewModel.conId ?? null,
+  };
+}
+
+function sameDisplayedContract(strategyLeg, rowLeg) {
+  const strategyStrike = finiteStrike(strategyLeg);
+  const rowStrike = finiteStrike(rowLeg);
+  if (strategyStrike == null || rowStrike == null || strategyStrike !== rowStrike) return false;
+  const strategyConId = strategyLeg.conId ?? strategyLeg.contractId ?? null;
+  const rowConId = rowLeg.conId ?? rowLeg.contractId ?? null;
+  if (strategyConId == null || rowConId == null) return strategyConId == null;
+  return Number(strategyConId) === Number(rowConId);
+}
+
+/**
+ * Contrat réellement retenu par la stratégie BALANCED quand il n'y a pas de
+ * native. Le filtre juge ce contrat (SAFE ou AGGRESSIVE), sans en choisir un autre.
+ */
+function resolveBalancedFallbackContract(resolution, candidate, safeLeg, aggressiveLeg) {
+  if (resolution?.source === BALANCED_LEG_SOURCES.NATIVE) return null;
+  const fromResolution = (mode, source) => {
+    const rowLeg = mode === "SAFE" ? safeLeg : aggressiveLeg;
+    const strategyLeg = resolution?.selectedLeg;
+    const leg = sameDisplayedContract(strategyLeg, rowLeg) ? rowLeg : strategyLeg;
+    if (finiteStrike(leg) == null) return null;
+    return { mode, leg, source, allowPriority: mode === "AGGRESSIVE" };
+  };
+  if (resolution?.source === BALANCED_LEG_SOURCES.FALLBACK_SAFE) {
+    return fromResolution("SAFE", resolution.source);
+  }
+  if (resolution?.source === BALANCED_LEG_SOURCES.FALLBACK_AGGRESSIVE) {
+    return fromResolution("AGGRESSIVE", resolution.source);
+  }
+  const viewModel = candidate?.balancedCardViewModel;
+  if (viewModel?.available !== true) return null;
+  if (viewModel.source === BALANCED_LEG_SOURCES.FALLBACK_SAFE) {
+    const leg = sameDisplayedContract({ strike: viewModel.strike, conId: viewModel.conId }, safeLeg)
+      ? safeLeg
+      : legFromBalancedViewModel(viewModel);
+    if (finiteStrike(leg) == null) return null;
+    return { mode: "SAFE", leg, source: viewModel.source, allowPriority: false };
+  }
+  if (viewModel.source === BALANCED_LEG_SOURCES.FALLBACK_AGGRESSIVE) {
+    const leg = sameDisplayedContract({ strike: viewModel.strike, conId: viewModel.conId }, aggressiveLeg)
+      ? aggressiveLeg
+      : legFromBalancedViewModel(viewModel);
+    if (finiteStrike(leg) == null) return null;
+    return { mode: "AGGRESSIVE", leg, source: viewModel.source, allowPriority: true };
+  }
+  return null;
 }
 
 /**
  * Choix principal du scan. Ne modifie pas le classement des combinaisons.
  * Seule une jambe BALANCED_NATIVE peut occuper la troisième place.
+ * Sous le filtre BALANCED, le contrat jugé est celui de la stratégie :
+ * native, ou le fallback SAFE / AGGRESSIVE déjà retenu.
  */
 export function selectPrincipalThreeLeg({
   safeLeg = null,
@@ -257,6 +413,8 @@ export function selectPrincipalThreeLeg({
   candidate = null,
   earningsRisk = false,
   definitiveRejections = null,
+  modeFilter = "all",
+  evaluateSessionLeg = null,
 } = {}) {
   const resolution = balancedResolution ?? (candidate ? nativeResolutionFromRow(candidate) : null);
   const rejections = readDefinitiveRejections(definitiveRejections);
@@ -269,9 +427,13 @@ export function selectPrincipalThreeLeg({
   ];
 
   const exclusions = [];
+  const requestedMode = normalizeModeFilter(modeFilter);
   const nativeSource = resolution?.source ?? null;
   const nativeLeg =
     nativeSource === BALANCED_LEG_SOURCES.NATIVE && resolution?.selectedLeg ? resolution.selectedLeg : null;
+  const fallbackContract = requestedMode === "BALANCED" && !nativeLeg
+    ? resolveBalancedFallbackContract(resolution, candidate, safeLeg, aggressiveLeg)
+    : null;
   if (nativeLeg) {
     entries.push(
       evaluateLeg("BALANCED", nativeLeg, {
@@ -279,7 +441,7 @@ export function selectPrincipalThreeLeg({
         source: BALANCED_LEG_SOURCES.NATIVE,
       }),
     );
-  } else {
+  } else if (!fallbackContract) {
     exclusions.push({
       mode: "BALANCED",
       reasonCode:
@@ -290,47 +452,106 @@ export function selectPrincipalThreeLeg({
   }
 
   const presentEntries = entries.filter((entry) => entry.present);
-  const executablePool = presentEntries.filter((entry) => entry.executable);
-  const watchPool = presentEntries.filter((entry) => entry.admissible && entry.grade === "WATCH");
-  const surveillancePool = presentEntries.filter(
-    (entry) => entry.admissible && !entry.executable && entry.grade !== "WATCH",
-  );
+  let considered;
+  if (requestedMode === "BALANCED" && !nativeLeg) {
+    if (!fallbackContract) {
+      considered = [];
+    } else {
+      const existing = presentEntries.find(
+        (entry) => entry.mode === fallbackContract.mode && entry.leg === fallbackContract.leg,
+      );
+      const veto = fallbackContract.mode === "AGGRESSIVE" ? aggressiveVeto : safeVeto;
+      const judged = existing
+        ? { ...existing, source: fallbackContract.source }
+        : evaluateLeg(fallbackContract.mode, fallbackContract.leg, {
+            ...veto,
+            allowPriority: fallbackContract.allowPriority === true,
+            source: fallbackContract.source,
+          });
+      considered = judged?.present ? [judged] : [];
+    }
+  } else if (requestedMode) {
+    considered = presentEntries.filter((entry) => entry.mode === requestedMode);
+  } else {
+    considered = presentEntries;
+  }
+  const failureByMode = new Map();
+  const admissible = [];
+  for (const entry of considered) {
+    const gate = topGateFailure(entry);
+    if (gate) {
+      failureByMode.set(entry.mode, gate);
+      continue;
+    }
+    const session = sessionFailure(entry, evaluateSessionLeg);
+    if (session) {
+      failureByMode.set(entry.mode, session);
+      continue;
+    }
+    admissible.push(entry);
+  }
 
   let winner = null;
   let selectionPool = "NONE";
-  if (executablePool.length > 0) {
-    winner = executablePool.slice().sort(comparePrincipalLegs)[0];
+  let topExecutableEligible = false;
+  if (admissible.length > 0) {
+    winner = admissible.slice().sort(comparePrincipalLegs)[0];
     selectionPool = "EXECUTABLE";
-  } else if (watchPool.length > 0) {
-    winner = watchPool.slice().sort(comparePrincipalLegs)[0];
-    selectionPool = "WATCH";
-  } else if (surveillancePool.length > 0) {
-    winner = surveillancePool.slice().sort(comparePrincipalLegs)[0];
-    selectionPool = "SURVEILLANCE";
+    topExecutableEligible = true;
+  } else if (requestedMode) {
+    winner = considered[0] ?? null;
+    selectionPool = poolOf(winner);
+  } else {
+    const executablePool = presentEntries.filter((entry) => entry.executable);
+    const watchPool = presentEntries.filter((entry) => entry.admissible && entry.grade === "WATCH");
+    const surveillancePool = presentEntries.filter(
+      (entry) => entry.admissible && !entry.executable && entry.grade !== "WATCH",
+    );
+    if (executablePool.length > 0) {
+      winner = executablePool.slice().sort(comparePrincipalLegs)[0];
+      selectionPool = "EXECUTABLE";
+    } else if (watchPool.length > 0) {
+      winner = watchPool.slice().sort(comparePrincipalLegs)[0];
+      selectionPool = "WATCH";
+    } else     if (surveillancePool.length > 0) {
+      winner = surveillancePool.slice().sort(comparePrincipalLegs)[0];
+      selectionPool = "SURVEILLANCE";
+    }
   }
 
   for (const entry of presentEntries) {
-    if (winner && entry === winner) continue;
+    if (winner && (entry === winner || (entry.mode === winner.mode && entry.leg === winner.leg))) continue;
+    if (requestedMode && entry.mode !== requestedMode) {
+      exclusions.push({ mode: entry.mode, reasonCode: "FILTER_EXCLUDED" });
+      continue;
+    }
+    const failure = failureByMode.get(entry.mode);
     exclusions.push({
       mode: entry.mode,
-      reasonCode: entry.reasonCode || "OUTRANKED",
+      reasonCode: entry.reasonCode || failure?.code || "OUTRANKED",
     });
   }
   exclusions.sort(
     (left, right) => (IDENTITY_ORDER[left.mode] ?? 9) - (IDENTITY_ORDER[right.mode] ?? 9),
   );
 
-  if (!winner) return emptySelection(exclusions);
+  const winnerFailure = winner ? failureByMode.get(winner.mode) ?? null : null;
+  const consideredFailures = considered.map((entry) => failureByMode.get(entry.mode)).filter(Boolean);
+  const unexplainedFailure = winnerFailure
+    ?? consideredFailures.find((failure) => failure.code === "FINANCIAL_VETO")
+    ?? consideredFailures[0]
+    ?? null;
+  const admission = topExecutableEligible
+    ? { noneAdmissible: false, code: null, mode: winner.mode, detail: null, consideredCount: considered.length }
+    : {
+        noneAdmissible: true,
+        code: unexplainedFailure?.code ?? "NONE_ADMISSIBLE",
+        mode: winner?.mode ?? requestedMode ?? null,
+        detail: unexplainedFailure?.detail ?? null,
+        consideredCount: considered.length,
+      };
 
-  const topExecutableEligible =
-    selectionPool === "EXECUTABLE" &&
-    winner.executable === true &&
-    (winner.grade === "A" || winner.grade === "B") &&
-    winner.popKnown === true &&
-    winner.popPct >= TOP_MIN_POP_PCT &&
-    Number.isFinite(winner.spreadPct) &&
-    winner.spreadPct <= TOP_MAX_SPREAD_PCT &&
-    winner.veto !== true;
+  if (!winner) return emptySelection(exclusions, admission);
 
   return {
     finalDisplayMode: winner.mode,
@@ -354,10 +575,11 @@ export function selectPrincipalThreeLeg({
       popPct: entry.popPct,
     })),
     exclusions,
+    admission,
   };
 }
 
-export function selectPrincipalThreeLegFromRow(row) {
+export function selectPrincipalThreeLegFromRow(row, options = {}) {
   const diagnostics = row?.recommendationDiagnostics ?? null;
   return selectPrincipalThreeLeg({
     safeLeg: row?.safeStrike ?? null,
@@ -365,5 +587,7 @@ export function selectPrincipalThreeLegFromRow(row) {
     candidate: row,
     earningsRisk: rowHasEarningsVeto(row),
     definitiveRejections: diagnostics?.definitiveRejections ?? null,
+    modeFilter: options.modeFilter ?? "all",
+    evaluateSessionLeg: options.evaluateSessionLeg ?? null,
   });
 }

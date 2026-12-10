@@ -293,10 +293,12 @@ function finalizeModePresentation(base, { scannerMode, scannerGrade, modeFilter 
  * grade, strike, prime, rendement, spread, distance et POP proviennent tous
  * du même objet jambe (displayLeg). Aucun mélange de sources.
  */
-export function resolveDashboardModePresentation(row, { modeFilter = "all" } = {}) {
+export function resolveDashboardModePresentation(row, { modeFilter = "all", evaluateSessionLeg = null } = {}) {
   const { balancedVm, balancedSource, balancedAvailable } = resolveBalancedBucketContext(row);
   const recommendation = getFinalDisplayRecommendation(row);
-  const principal = selectPrincipalThreeLegFromRow(row);
+  const principal = selectPrincipalThreeLegFromRow(row, {
+    evaluateSessionLeg: evaluateSessionLeg ?? row?.evaluateSessionLeg ?? null,
+  });
   const scannerMode = principal.finalDisplayMode;
   const scannerGrade = principal.finalDisplayGrade;
   const context = { scannerMode, scannerGrade, modeFilter };

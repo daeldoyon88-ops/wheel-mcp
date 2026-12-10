@@ -97,7 +97,7 @@ import {
   SAFE_ANNUAL_SIMPLE_MIN_PCT,
   SAFE_BASE_PERIOD_MIN_PCT,
 } from "./capitalComboPortfolio.js";
-import { resolvePrincipalLegMarketState, selectPrincipalThreeLeg, selectPrincipalThreeLegFromRow } from "./threeLegSelection.js";
+import { describePrincipalAdmission, resolvePrincipalLegMarketState, selectPrincipalThreeLeg, selectPrincipalThreeLegFromRow } from "./threeLegSelection.js";
 import {
   SCAN_DATA_STATUS,
   applyIbkrProvenanceOverlay,
@@ -108,7 +108,6 @@ import {
   formatScanDataStatusLabel,
   isRowActionableForSession,
   isRowIndicativeForClosedMarket,
-  isContractFinanciallyEligibleNow,
   resolveActionableSessionId,
   resolveNyRegularSession,
   resolveRowActionabilityReason,
@@ -119,6 +118,7 @@ import {
   validateIbkrRowForSession,
   buildJournalAdmissibleRow,
   isContractAdmissibleNow,
+  buildPrincipalSessionEvaluator,
   isTechnicalContextGuaranteed,
   nextNyMarketBoundaryMs,
   nextValidationExpiryMs,
@@ -3457,11 +3457,15 @@ function FaceplateStrikeOpportunities({ item }) {
   // recommandation canonique du scan (getFinalDisplayRecommendation), jamais
   // l'appartenance aux portefeuilles Combinaisons capital.
   const semantics = resolveScanRecommendationSemantics(item);
+  const sessionPrincipal = selectPrincipalThreeLegFromRow(item, {
+    evaluateSessionLeg: buildPrincipalSessionEvaluator(item),
+  });
+  const scanRecommendationGrade = sessionPrincipal.finalDisplayGrade;
+  const isSafeScanRecommended = sessionPrincipal.finalDisplayMode === "SAFE";
+  const isAggressiveScanRecommended = sessionPrincipal.finalDisplayMode === "AGGRESSIVE";
+  const isBalancedScanRecommended = sessionPrincipal.finalDisplayMode === "BALANCED"
+    && sessionPrincipal.selectedLegSource === "BALANCED_NATIVE";
   const {
-    scanRecommendationGrade,
-    isSafeScanRecommended,
-    isAggressiveScanRecommended,
-    isBalancedScanRecommended,
     isInSafePortfolio,
     isInBalancedPortfolio,
     isInAggressivePortfolio,
@@ -6248,7 +6252,7 @@ function getCreamQualityScore(card) {
   return Math.max(0, Math.min(100, Math.round(score)));
 }
 
-function getCreamQualityBucket(card) {
+function getCreamQualityBucket(card, { modeFilter = "all" } = {}) {
   const meta = getTickerDisplayMeta(String(card?.ticker ?? "").toUpperCase());
   const safe = getSafeSpreadPct(card);
   const agg = getAggressiveSpreadPct(card);
@@ -6285,50 +6289,25 @@ function getCreamQualityBucket(card) {
       reasons: [`spread extrême ${activeSpread.toFixed(0)}%`],
     };
   }
-  const principal = selectPrincipalThreeLegFromRow(card);
+  const principal = selectPrincipalThreeLegFromRow(card, {
+    modeFilter,
+    evaluateSessionLeg: buildPrincipalSessionEvaluator(card),
+  });
+  const described = principal.topExecutableEligible
+    ? null
+    : describePrincipalAdmission(principal.admission, card?.actionability);
+  if (described?.bucket === "watchOnly") {
+    return { bucket: "watchOnly", label: described.label, reasons: described.reasons };
+  }
   const { finalDisplayMode: mode, finalDisplayGrade: recGrade } = getFinalDisplayRecommendation(card);
   const isWatchable = (mode === "SAFE" || mode === "AGGRESSIVE") && recGrade === "WATCH";
 
-  // Lot B : Top exécutables exige une validation IBKR de la session courante. La ligne reste
-  // consultable (bucket surveillance) avec le motif ; aucune formule de grade n'est modifiée.
-  // Hors séance, une ligne financièrement admissible reste dans le Top, avec un libellé indicatif.
+  // Lot B : le contrat retenu a déjà passé la validation de session.
+  // Hors séance, le libellé reste indicatif. En séance, il reste exécutable.
   const indicativeWarning = card?.actionability?.indicativeWarning || CLOSED_MARKET_INDICATIVE_WARNING;
-  let indicativeTop = false;
-  if (principal.topExecutableEligible && card?.actionability && card.actionability.actionable === false) {
-    indicativeTop = card.actionability.indicative === true &&
-      isContractFinanciallyEligibleNow(
-        card.ibkrValidation,
-        principal.finalDisplayMode,
-        principal.selectedLeg,
-        card.actionability.atMs ?? Date.now()
-      );
-    if (!indicativeTop) {
-      return {
-        bucket: "watchOnly",
-        label: "Non actionnable — validation IBKR requise",
-        reasons: [`non validé IBKR : ${card.actionability.reason ?? "motif inconnu"}`],
-      };
-    }
-  }
-  // Lot B : une ligne validée ne certifie pas toutes ses jambes ; le contrat principal retenu
-  // (SAFE, AGGRESSIVE ou BALANCED) doit lui-même être admissible et encore valide.
-  if (
-    principal.topExecutableEligible &&
-    card?.actionability?.actionable === true &&
-    !isContractAdmissibleNow(
-      card.ibkrValidation,
-      principal.finalDisplayMode,
-      principal.selectedLeg,
-      card.actionability.atMs ?? Date.now()
-    )
-  ) {
-    const contractReasons = card.ibkrValidation?.contracts?.[principal.finalDisplayMode]?.reasons ?? [];
-    return {
-      bucket: "watchOnly",
-      label: "Non actionnable — contrat principal non validé IBKR",
-      reasons: [`contrat ${principal.finalDisplayMode} non admissible : ${contractReasons[0] ?? "contrat_non_admissible"}`],
-    };
-  }
+  const indicativeTop = principal.topExecutableEligible &&
+    card?.actionability?.actionable === false &&
+    card?.actionability?.indicative === true;
 
   if (principal.topExecutableEligible) {
     const reasons = [];
@@ -6348,6 +6327,13 @@ function getCreamQualityBucket(card) {
       indicative: indicativeTop,
       indicativeWarning: indicativeTop ? indicativeWarning : null,
     };
+  }
+  const gateReasons = described?.reasons ?? [];
+  if (gateReasons.length && meta.isFavorite) {
+    return { bucket: "favoriteWatch", label: "Favoris surveillés", reasons: gateReasons };
+  }
+  if (gateReasons.length) {
+    return { bucket: "watchOnly", label: "Autres à surveiller", reasons: gateReasons };
   }
   if (meta.isFavorite) {
     const reasons = [];
@@ -6622,7 +6608,9 @@ function getIbkrActionabilityStatus(item) {
     };
   }
   if (item.actionability?.actionable) {
-    const selected = selectPrincipalThreeLegFromRow(item);
+    const selected = selectPrincipalThreeLegFromRow(item, {
+      evaluateSessionLeg: buildPrincipalSessionEvaluator(item),
+    });
     if (!isContractAdmissibleNow(item.ibkrValidation, selected.finalDisplayMode, selected.selectedLeg, item.actionability.atMs)) {
       return { label: "Non validé IBKR", tone: "warn", className: "border-amber-800 bg-amber-950/40 text-amber-300" };
     }
@@ -8162,7 +8150,7 @@ function CremeDeLaCremePanel({ items, ibkrBatchByTicker, yahooRankForIbkrBySymbo
     // cryptoBlocked initialisé mais non rendu — évite un crash sur .push()
     const groups = Object.fromEntries([...CREAM_BUCKET_ORDER, "cryptoBlocked"].map(b => [b, []]));
     items.forEach((item) => {
-      const info = getCreamQualityBucket(item);
+      const info = getCreamQualityBucket(item, { modeFilter });
       const score = getCreamQualityScore(item);
       groups[info.bucket].push({ item, info, score });
     });
@@ -8170,7 +8158,7 @@ function CremeDeLaCremePanel({ items, ibkrBatchByTicker, yahooRankForIbkrBySymbo
       CREAM_BUCKET_ORDER.forEach(b => groups[b].sort((a, z) => z.score - a.score));
     }
     return groups;
-  }, [items, sortBy]);
+  }, [items, sortBy, modeFilter]);
 
   // Buckets effectivement présents, dans l'ordre d'affichage.
   const availableBuckets = CREAM_BUCKET_ORDER.filter((b) => classified[b].length > 0);
@@ -8372,7 +8360,10 @@ function CremeTableRow({
   highlightedTicker,
   modeFilter = "all",
 }) {
-  const modePresentation = resolveDashboardModePresentation(item, { modeFilter });
+  const modePresentation = resolveDashboardModePresentation(item, {
+    modeFilter,
+    evaluateSessionLeg: buildPrincipalSessionEvaluator(item),
+  });
   const tickerMeta = getTickerDisplayMeta(item.ticker);
   const resolvedName =
     tickerMeta.name ?? item.companyName ?? item.longName ?? item.shortName ?? null;
@@ -8832,7 +8823,7 @@ function buildCreamRankExplanation(item) {
   return { tier, positives, penalties, limits };
 }
 
-function DetailModal({ item, seasonalityEntry = null, scanSession, validityClockMs, onClose }) {
+function DetailModal({ item, seasonalityEntry = null, scanSession, validityClockMs, modeFilter = "all", onClose }) {
   const [loading, setLoading] = useState(false);
   const [liveData, setLiveData] = useState(null);
   const [error, setError] = useState("");
@@ -8917,17 +8908,23 @@ function DetailModal({ item, seasonalityEntry = null, scanSession, validityClock
 
   if (!item) return null;
 
-  const presentation = resolveDashboardModePresentation(item);
-  const { bucketMode: finalDisplayMode, grade: finalDisplayGrade } = presentation;
   const actionable = isRowActionableForSession(item, resolveActionableSessionId(scanSession), validityClockMs);
+  const indicative = item.actionability?.indicative === true;
   const decisionItem = {
     ...item,
     actionability: {
       actionable,
+      indicative,
+      indicativeWarning: indicative ? item.actionability?.indicativeWarning || closedMarketIndicativeWarning(scanSession) : null,
       reason: actionable ? null : resolveRowActionabilityReason(item, scanSession, validityClockMs),
       atMs: validityClockMs,
     },
   };
+  const presentation = resolveDashboardModePresentation(decisionItem, {
+    modeFilter,
+    evaluateSessionLeg: buildPrincipalSessionEvaluator(decisionItem),
+  });
+  const { bucketMode: finalDisplayMode, grade: finalDisplayGrade } = presentation;
 
   const relevantEarningsDate = pickRelevantEarningsDate({
     earningsDate: item.earningsDate ?? item.raw?.earningsDate ?? null,
@@ -9033,7 +9030,7 @@ function DetailModal({ item, seasonalityEntry = null, scanSession, validityClock
   // ── Synthèse décision (reprise des infos utiles de la fiche inline) ──
   // Aucune donnée inventée : tout est dérivé de `item` via les mêmes helpers que la carte inline.
   const detailCreamScore = getCreamQualityScore(item);
-  const detailCreamBucket = getCreamQualityBucket(decisionItem);
+  const detailCreamBucket = getCreamQualityBucket(decisionItem, { modeFilter });
   const detailCreamCfg = CREAM_BUCKET_CONFIG[detailCreamBucket?.bucket] ?? CREAM_BUCKET_CONFIG.watchOnly;
   const detailTickerMeta = getTickerDisplayMeta(item.ticker);
   const detailTierStyle = QUALITY_TIER_STYLE[detailTickerMeta.qualityTier] ?? QUALITY_TIER_STYLE["Inconnu à valider"];
@@ -19293,6 +19290,7 @@ export default function Dashboard() {
       </div>
       <DetailModal
         item={selectedItem}
+        modeFilter={filter}
         scanSession={scanSession}
         validityClockMs={validityClockMs}
         seasonalityEntry={

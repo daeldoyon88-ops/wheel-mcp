@@ -10,6 +10,7 @@ import {
   resolveBalancedLegSelection,
 } from "./capitalComboPortfolio.js";
 import { selectPrincipalThreeLeg, selectPrincipalThreeLegFromRow } from "./threeLegSelection.js";
+import { resolveBalancedCardViewModel, resolveDashboardModePresentation } from "./balancedModeUi.js";
 
 const EXPIRATION = "2026-07-31";
 
@@ -108,6 +109,48 @@ function makeCandidate({
     proDistanceScore: 0.8,
   };
 }
+
+test("NVDA — Tous et BALANCED affichent le même contrat et ses propres rendement et spread", () => {
+  const expiration = "2026-12-11";
+  const nvdaLeg = (strike, bid, ask) => ({
+    ...makeLeg(strike, 0, { ticker: "NVDA", bid, ask, dteDays: 2, pop: 0.96 }),
+    expiration, distancePct: (strike / 132.21 - 1) * 100,
+    quoteSource: "IBKR", volume: 800, openInterest: 1000,
+  });
+  const safeStrike = { ...nvdaLeg(117, 0.67, 0.70), weeklyYield: (0.67 / 117) * 100 };
+  const aggressiveStrike = { ...nvdaLeg(123, 1.50, 1.70), weeklyYield: (1.50 / 123) * 100 };
+  const balanced = nvdaLeg(120, 1.01, 1.02);
+  delete balanced.weeklyYield;
+  delete balanced.spreadPct;
+  delete balanced.liquidity;
+  const row = {
+    ticker: "NVDA", symbol: "NVDA", price: 132.21, targetExpiration: expiration, dteDays: 2,
+    safeStrike, aggressiveStrike, optionsSource: "IBKR live", balancedPutChainAvailable: true,
+    weeklyReturn: safeStrike.weeklyYield, ibkrDirect: { putCandidates: [balanced] },
+  };
+  row.balancedCardViewModel = resolveBalancedCardViewModel({ candidate: row, usableCapital: 50_000 });
+  const presentation = (modeFilter) => resolveDashboardModePresentation(row, { modeFilter });
+  for (const modeFilter of ["all", "BALANCED"]) {
+    const view = presentation(modeFilter);
+    assert.equal(view.mode, "BALANCED");
+    assert.equal(view.displayLeg.conId, balanced.conId);
+    assert.equal(view.strike, 120);
+    assert.equal(view.premium, 1.01);
+    assert.equal(view.periodYieldPct.toFixed(2), "0.84");
+    assert.equal(view.spreadPct.toFixed(1), "1.0");
+    assert.equal(view.popPct, 96);
+  }
+  for (const [mode, conId, period] of [["SAFE", safeStrike.conId, "0.57"], ["AGGRESSIVE", aggressiveStrike.conId, "1.22"]]) {
+    const view = presentation(mode);
+    assert.equal(view.displayLeg.conId, conId);
+    assert.equal(view.periodYieldPct.toFixed(2), period);
+    const recommendedRow = { ...row, balancedCardViewModel: null, ibkrDirect: null,
+      safeStrike: mode === "SAFE" ? safeStrike : null, aggressiveStrike: mode === "AGGRESSIVE" ? aggressiveStrike : null };
+    const all = resolveDashboardModePresentation(recommendedRow);
+    assert.equal(all.displayLeg.conId, conId);
+    assert.equal(all.periodYieldPct.toFixed(2), period);
+  }
+});
 
 function pickSignature(combos) {
   return Object.fromEntries(

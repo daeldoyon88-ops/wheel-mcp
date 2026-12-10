@@ -68,6 +68,10 @@ _PUT_ENRICHMENT_KEYS = (
     "quoteTimestamp",
     "modelGreeksTimestamp",
     "modelGreeksSource",
+    # LOTB-EVIDENCE-BEGIN
+    "quoteEvidence",
+    "impliedVolatilitySource",
+    # LOTB-EVIDENCE-END
 )
 
 
@@ -480,6 +484,254 @@ def _make_emit_with_forensics(state: dict):
         _emit_json(payload)
 
     return _emit_with_forensics
+# LOTB-EVIDENCE-BEGIN
+from weakref import WeakKeyDictionary, ref
+
+QUOTE_EVIDENCE_SCHEMA_VERSION = 2
+_LOTB_SUBSCRIPTIONS = WeakKeyDictionary()
+_LOTB_PRICE_FIELDS = {
+    1: "bid", 2: "ask", 4: "last", 9: "close",
+    66: "bid", 67: "ask", 68: "last", 75: "close",
+}
+
+
+def _lotb_utc_now_iso() -> str:
+    return _iso_timestamp(datetime.now(timezone.utc))
+
+
+class _LotbQuoteObserver:
+    """Captures the events consumed by ib_async while keeping its quote calculations intact."""
+
+    def __init__(self, wrapper):
+        self.wrapper = wrapper
+        self.requested_type = None
+        self.generation = 0
+        self.sequence = 0
+        self.start_ticker = wrapper.startTicker
+        self.end_ticker = wrapper.endTicker
+        self.price_size_tick = wrapper.priceSizeTick
+        self.market_data_type = wrapper.marketDataType
+        wrapper.startTicker = self.start
+        wrapper.endTicker = self.end
+        wrapper.priceSizeTick = self.price
+        wrapper.marketDataType = self.data_type
+
+    def start(self, reqId, contract, tickType):
+        ticker = self.start_ticker(reqId, contract, tickType)
+        if tickType == "mktData":
+            try:
+                ticker._lotbContract = contract
+            except Exception:
+                pass
+            self.generation += 1
+            _LOTB_SUBSCRIPTIONS[ticker] = {
+                "observer": ref(self),
+                "reqId": reqId,
+                "generation": self.generation,
+                "startedAt": _lotb_utc_now_iso(),
+                "contract": _lotb_contract_identity(contract),
+                "marketDataTypeRequested": self.requested_type,
+                "typeEvent": None,
+                "callbacks": [],
+                "prices": {},
+            }
+        return ticker
+
+    def end(self, ticker, tickType):
+        req_id = self.end_ticker(ticker, tickType)
+        if tickType == "mktData" and req_id:
+            _LOTB_SUBSCRIPTIONS.pop(ticker, None)
+        return req_id
+
+    def active(self, req_id):
+        ticker = self.wrapper.reqId2Ticker.get(req_id)
+        # ib_async may retain reqId2Ticker and reuse its Ticker after cancellation.
+        if self.wrapper.ticker2ReqId["mktData"].get(ticker) != req_id:
+            return None, None
+        record = _LOTB_SUBSCRIPTIONS.get(ticker)
+        if record is not None and record["reqId"] == req_id:
+            return ticker, record
+        return None, None
+
+    def event(self):
+        self.sequence += 1
+        return {
+            "receivedAt": _iso_timestamp(self.wrapper.lastTime),
+            "sequence": self.sequence,
+        }
+
+    def data_type(self, reqId, marketDataId):
+        self.market_data_type(reqId, marketDataId)
+        _, record = self.active(reqId)
+        if record is None:
+            return
+        callbacks = record["callbacks"]
+        if not callbacks or callbacks[-1] != marketDataId:
+            callbacks.append(marketDataId)
+            record["typeEvent"] = {"type": marketDataId, **self.event()}
+
+    def price(self, reqId, tickType, price, size):
+        self.price_size_tick(reqId, tickType, price, size)
+        field = _LOTB_PRICE_FIELDS.get(tickType)
+        if field is None:
+            return
+        ticker, record = self.active(reqId)
+        if record is not None:
+            type_event = record["typeEvent"] or {}
+            record["prices"][field] = {
+                # Read the value applied by ib_async, including its empty bid/ask handling.
+                "price": _json_number(_safe_attr(ticker, field)),
+                "tickType": tickType,
+                "marketDataType": type_event.get("type"),
+                "marketDataTypeSequence": type_event.get("sequence"),
+                **self.event(),
+            }
+
+
+def _lotb_install_market_data_type_observer(ib, requested_type=None) -> bool:
+    wrapper = _safe_attr(ib, "wrapper")
+    methods = ("startTicker", "endTicker", "marketDataType", "priceSizeTick")
+    if not all(callable(_safe_attr(wrapper, method)) for method in methods):
+        return False
+    observer = _safe_attr(wrapper, "_lotbQuoteObserver")
+    if observer is None:
+        observer = _LotbQuoteObserver(wrapper)
+        wrapper._lotbQuoteObserver = observer
+    if requested_type is not None:
+        observer.requested_type = requested_type
+    return True
+
+
+def _lotb_begin_quote_window(ib, state: dict, requested_type=None) -> None:
+    try:
+        state["lotbQuoteWindowStartedAt"] = _lotb_utc_now_iso()
+        state["lotbObserverInstalled"] = _lotb_install_market_data_type_observer(ib, requested_type)
+    except Exception:
+        pass
+
+
+def _lotb_quote_window(state: dict) -> dict:
+    return {
+        "startedAt": (state or {}).get("lotbQuoteWindowStartedAt"),
+        "endedAt": _lotb_utc_now_iso(),
+        "clock": "python_local_utc",
+        "marketDataTypeObserverInstalled": bool((state or {}).get("lotbObserverInstalled")),
+    }
+
+
+def _lotb_implied_volatility_source(ticker):
+    """Même ordre de repli que _model_greeks_fields : sous-source de l'IV retenue."""
+    greeks = _safe_attr(ticker, "modelGreeks")
+    if _finite_number(_safe_attr(greeks, "impliedVol")) is not None:
+        return "modelGreeks.impliedVol"
+    if _finite_number(_safe_attr(greeks, "impliedVolatility")) is not None:
+        return "modelGreeks.impliedVolatility"
+    if _finite_number(_safe_attr(ticker, "impliedVolatility")) is not None:
+        return "ticker.impliedVolatility"
+    if _finite_number(_safe_attr(ticker, "impliedVol")) is not None:
+        return "ticker.impliedVol"
+    return None
+
+
+def _lotb_underlying_price_source(bid, ask, last, close, market_price):
+    """Source effective de _pick_underlying_price (market_price or last or mid or close)."""
+    mid = (bid + ask) / 2 if bid is not None and ask is not None else None
+    if market_price:
+        return "marketPrice"
+    if last:
+        return "last"
+    if mid:
+        return "mid"
+    if close:
+        return "close"
+    return None
+
+
+def _lotb_underlying_price_input(ticker, source, bid, ask, last, market_price):
+    if source != "marketPrice":
+        return source
+    has_book = _safe_attr(ticker, "hasBidAsk")
+    if callable(has_book):
+        if has_book() and bid is not None and ask is not None:
+            if last is not None and bid <= last <= ask:
+                return "last" if market_price == last else None
+            return "mid" if market_price == (bid + ask) / 2 else None
+        if market_price == last:
+            return "last"
+    return None
+
+
+def _lotb_contract_identity(contract):
+    strike = _json_number(_safe_attr(contract, "strike"))
+    return {
+        **_contract_fields(contract),
+        "symbol": _clean_string(_safe_attr(contract, "symbol")),
+        "secType": _clean_string(_safe_attr(contract, "secType")),
+        "right": _clean_string(_safe_attr(contract, "right")),
+        "strike": strike if strike is not None and strike > 0 else None,
+        "expiration": _clean_string(_safe_attr(contract, "lastTradeDateOrContractMonth")),
+    }
+
+
+def _lotb_quote_evidence(ticker, contract=None) -> dict:
+    """Instantané de preuve pris au moment où les valeurs de la jambe sont lues."""
+    try:
+        c = contract if contract is not None else _safe_attr(ticker, "contract")
+        identity = _lotb_contract_identity(c)
+        record = _LOTB_SUBSCRIPTIONS.get(ticker) if ticker is not None else None
+        if record is not None:
+            observer = record["observer"]()
+            if (
+                observer is None
+                or observer.active(record["reqId"])[0] is not ticker
+                or record["contract"] != identity
+            ):
+                record = None
+        callbacks = list(record["callbacks"]) if record is not None else []
+        type_event = record["typeEvent"] if record is not None else None
+        price_events = dict(record["prices"]) if record is not None else {}
+        last_book_event = max(
+            (price_events[side] for side in ("bid", "ask") if side in price_events),
+            key=lambda event: event["sequence"],
+            default={},
+        )
+        read_at = _lotb_utc_now_iso()
+        ticker_type = _safe_attr(ticker, "marketDataType")
+        try:
+            ticker_type = int(ticker_type) if ticker_type is not None else None
+        except Exception:
+            ticker_type = None
+        return {
+            "schemaVersion": QUOTE_EVIDENCE_SCHEMA_VERSION,
+            "marketDataTypeCallbacks": callbacks,
+            "marketDataTypeCallbackLast": callbacks[-1] if callbacks else None,
+            "marketDataTypeTickerAttr": ticker_type,
+            "marketDataTypeRequested": record["marketDataTypeRequested"] if record is not None else None,
+            "marketDataTypeObserved": type_event["type"] if type_event is not None else None,
+            "marketDataTypeEvent": type_event,
+            "subscription": {
+                "reqId": record["reqId"],
+                "generation": record["generation"],
+                "startedAt": record["startedAt"],
+                "endedAt": read_at,
+            } if record is not None else None,
+            "priceEvents": price_events,
+            "tickTime": last_book_event.get("receivedAt"),
+            "tickTimeKind": "client_receipt_local_clock",
+            "marketTimestamp": None,
+            "readAt": read_at,
+            "bid": _json_number(_safe_attr(ticker, "bid")),
+            "ask": _json_number(_safe_attr(ticker, "ask")),
+            "last": _json_number(_safe_attr(ticker, "last")),
+            "close": _json_number(_safe_attr(ticker, "close")),
+            "contract": identity,
+        }
+    except Exception as exc:
+        return {
+            "schemaVersion": QUOTE_EVIDENCE_SCHEMA_VERSION,
+            "error": f"quote_evidence_failed: {type(exc).__name__}",
+        }
+# LOTB-EVIDENCE-END
 
 
 def _finite_signed_number(value):
@@ -585,6 +837,9 @@ def _model_greeks_fields(ticker) -> dict:
         "modelPrice": model_price,
         "modelGreeksTimestamp": model_timestamp,
         "modelGreeksSource": "modelGreeks" if has_model_greeks else None,
+        # LOTB-EVIDENCE-BEGIN
+        "impliedVolatilitySource": _lotb_implied_volatility_source(ticker),
+        # LOTB-EVIDENCE-END
     }
 
 
@@ -625,6 +880,9 @@ def _option_enrichment_fields(ticker, contract, right: str) -> dict:
         **_option_liquidity_fields(ticker, right),
         "mark": mark,
         "quoteTimestamp": _iso_timestamp(_safe_attr(ticker, "time")),
+        # LOTB-EVIDENCE-BEGIN
+        "quoteEvidence": _lotb_quote_evidence(ticker, contract),
+        # LOTB-EVIDENCE-END
     }
 
 
@@ -771,6 +1029,9 @@ def _leg_quotes(ticker) -> dict:
         "spreadPct": spread_pct,
         "primeUsed": prime_used,
         "primeReason": reason,
+        # LOTB-EVIDENCE-BEGIN
+        "quoteEvidence": _lotb_quote_evidence(ticker, getattr(ticker, "_lotbContract", None)),
+        # LOTB-EVIDENCE-END
     }
 
 
@@ -1179,6 +1440,13 @@ def main() -> int:
 
         if hasattr(ib, "reqMarketDataType"):
             ib.reqMarketDataType(market_data_type)
+        # LOTB-EVIDENCE-BEGIN
+        _lotb_begin_quote_window(
+            ib,
+            forensic_state,
+            market_data_type if hasattr(ib, "reqMarketDataType") else None,
+        )
+        # LOTB-EVIDENCE-END
         try:
             if hasattr(ib, "errorEvent"):
                 ib.errorEvent += _make_ibkr_error_recorder(forensic_state)
@@ -1220,6 +1488,13 @@ def main() -> int:
         u_c = _finite_number(_safe_attr(u_tk, "close"))
         u_mp = _extract_market_price(u_tk)
         underlying_price = _pick_underlying_price(u_b, u_a, u_l, u_c, u_mp)
+        # LOTB-EVIDENCE-BEGIN
+        lotb_underlying_price_source = _lotb_underlying_price_source(u_b, u_a, u_l, u_c, u_mp)
+        lotb_underlying_price_input = _lotb_underlying_price_input(
+            u_tk, lotb_underlying_price_source, u_b, u_a, u_l, u_mp,
+        )
+        lotb_underlying_quote_evidence = _lotb_quote_evidence(u_tk, underlying)
+        # LOTB-EVIDENCE-END
         if underlying_price is None:
             _emit(
                 _apply_dev_overlay(
@@ -1695,6 +1970,15 @@ def main() -> int:
             )
             return 1
         expected_move = sum(p[0] * p[1] for p in parts) / w_sum
+        # LOTB-EVIDENCE-BEGIN
+        lotb_used_em_roles = {"atm_call", "atm_put"}
+        if s1_val is not None:
+            lotb_used_em_roles.update(("strangle1_call", "strangle1_put"))
+        if s2_val is not None:
+            lotb_used_em_roles.update(("strangle2_call", "strangle2_put"))
+        for leg in em_options_out:
+            leg["usedInExpectedMove"] = leg["role"] in lotb_used_em_roles
+        # LOTB-EVIDENCE-END
         lower_bound = float(underlying_price) - expected_move
         upper_bound = float(underlying_price) + expected_move
         target_premium_raw = float(underlying_price) * MIN_PREMIUM_YIELD
@@ -2348,6 +2632,10 @@ def main() -> int:
                 "putOpenInterest": pc.get("putOpenInterest"),
                 "callOpenInterest": pc.get("callOpenInterest"),
                 "quoteTimestamp": pc.get("quoteTimestamp"),
+                # LOTB-EVIDENCE-BEGIN
+                "quoteEvidence": pc.get("quoteEvidence"),
+                "impliedVolatilitySource": pc.get("impliedVolatilitySource"),
+                # LOTB-EVIDENCE-END
             }
 
         aggressive_obj = _selection_obj(
@@ -2391,6 +2679,13 @@ def main() -> int:
             "symbol": symbol,
             "expiration": expiration,
             "underlyingPrice": underlying_price,
+            # LOTB-EVIDENCE-BEGIN
+            "underlyingPriceSource": lotb_underlying_price_source,
+            "underlyingPriceInput": lotb_underlying_price_input,
+            "underlyingQuoteEvidence": lotb_underlying_quote_evidence,
+            "quoteWindow": _lotb_quote_window(forensic_state),
+            "quoteEvidenceSchemaVersion": QUOTE_EVIDENCE_SCHEMA_VERSION,
+            # LOTB-EVIDENCE-END
             "method": "wheel_safe_aggressive_ibkr_shadow",
             "twoPhaseEnabled": two_phase_enabled,
             "quickPremiumGateEnabled": bool(two_phase_enabled and quick_premium_gate_enabled),

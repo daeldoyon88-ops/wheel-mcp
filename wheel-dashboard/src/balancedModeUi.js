@@ -315,7 +315,11 @@ export function resolveDashboardModePresentation(row, { modeFilter = "all" } = {
         legSourceLabel: LEG_SOURCE_LABELS[BALANCED_LEG_SOURCES.NATIVE] ?? "Native",
         underlyingLegMode: "BALANCED",
         filterMode: "BALANCED",
-        displayLeg: principal.selectedLeg,
+        displayLeg: principal.selectedLeg && {
+          ...principal.selectedLeg,
+          weeklyYield: principal.periodYieldPct,
+          liquidity: { ...principal.selectedLeg.liquidity, spreadPct: principal.spreadPct },
+        },
       },
       context,
     );
@@ -337,6 +341,9 @@ export function resolveDashboardModePresentation(row, { modeFilter = "all" } = {
             ? {
                 strike: balancedVm.strike,
                 bid: balancedVm.bid,
+                ask: balancedVm.ask,
+                conId: balancedVm.conId,
+                optionSymbol: balancedVm.optionSymbol,
                 premiumUsed: balancedVm.premium,
                 weeklyYield: balancedVm.periodYieldPct,
                 weeklyNormalizedYield: balancedVm.weeklyNormalizedYieldPct,

@@ -416,6 +416,13 @@ function buildLatestOptionSnapshotRecord(row) {
     dteAtScan: toNumberOrNull(row?.dteAtScan ?? snapshot?.dteAtScan),
     premiumYieldPct: computeRowPremiumYieldPct(row, snapshot),
     popEstimate: toNumberOrNull(row?.popEstimate ?? context?.popEstimate),
+    ...(Object.hasOwn(context, "popEstimates") && {
+      scanSessionId: row?.scanSessionId ?? null,
+      popOrigin: context.popSource,
+      popModel: context.popModel,
+      popStrike: context.popStrike,
+      popEstimates: context.popEstimates,
+    }),
     optionDataBadge: buildLatestOptionSnapshotBadge(snapshot, diagnostics, storageStatus),
     hasObservedIbkrOptionData: diagnostics.hasObservedIbkrOptionData,
     optionDataCompletenessPct: diagnostics.optionDataCompletenessPct,
@@ -449,6 +456,14 @@ function buildLatestOptionSnapshotRecord(row) {
       multiplier: contract?.multiplier ?? null,
       quoteTimestamp: quote?.quoteTimestamp ?? null,
       scanTimestamp: quote?.scanTimestamp ?? getStoredSnapshotScanTimestamp(row),
+      ...(Object.hasOwn(quote, "marketDataType") && {
+        marketDataType: quote.marketDataType,
+        requestedMarketDataType: quote.requestedMarketDataType,
+        requestId: quote.requestId,
+        generation: quote.generation,
+        bidReceivedAt: quote.bidReceivedAt,
+        askReceivedAt: quote.askReceivedAt,
+      }),
       missingFields: Array.isArray(snapshot?.missingFields) ? snapshot.missingFields : [],
       warnings,
     },
@@ -899,6 +914,84 @@ function normalizeDiagnosticsV12(candidate) {
   return hasValue ? normalized : null;
 }
 
+function readCaptureNumber(value) {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "string" && /^\d+(?:\.\d+)?$/.test(value.trim())) {
+    return toNumberOrNull(value);
+  }
+  return null;
+}
+
+function readCaptureTimestamp(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return null;
+  const time = Date.parse(value);
+  return Number.isFinite(time) ? new Date(time).toISOString() : null;
+}
+
+function readValidatedJournalQuote(strikeRow, symbol, expiration, strike) {
+  const input = strikeRow.validatedQuote;
+  const contract = input?.contract;
+  const conId = readCaptureNumber(contract?.conId);
+  const bid = readCaptureNumber(input?.bid);
+  const ask = readCaptureNumber(input?.ask);
+  const mid = readCaptureNumber(input?.mid);
+  const right = String(contract?.right ?? "").toUpperCase();
+  const marketDataType = readCaptureNumber(input?.marketDataType);
+  const requestedMarketDataType = readCaptureNumber(input?.requestedMarketDataType);
+  const requestId = readCaptureNumber(input?.requestId);
+  const generation = readCaptureNumber(input?.generation);
+  const bidReceivedAt = readCaptureTimestamp(input?.bidReceivedAt);
+  const askReceivedAt = readCaptureTimestamp(input?.askReceivedAt);
+  if (
+    !symbol || !/^\d{8}$/.test(expiration) ||
+    !Number.isSafeInteger(conId) || conId <= 0 || conId !== readCaptureNumber(strikeRow.conId) ||
+    normalizeSymbol(contract?.symbol) !== symbol || normalizeExpiration(contract?.expiration) !== expiration ||
+    (right !== "P" && right !== "PUT") || readCaptureNumber(contract?.strike) !== strike ||
+    readCaptureNumber(contract?.multiplier) !== 100 || marketDataType !== 1 || requestedMarketDataType !== 1 ||
+    !Number.isSafeInteger(requestId) || requestId <= 0 || !Number.isSafeInteger(generation) || generation <= 0 ||
+    bidReceivedAt == null || askReceivedAt == null ||
+    bid == null || ask == null || bid <= 0 || ask < bid ||
+    bid !== readCaptureNumber(strikeRow.bid) || ask !== readCaptureNumber(strikeRow.ask) ||
+    mid == null || Math.abs(mid - (bid + ask) / 2) > 1e-8
+  ) return null;
+
+  return {
+    contract: {
+      conId, symbol, expiration, right: "P", strike, multiplier: "100",
+      localSymbol: contract.localSymbol ?? null,
+      tradingClass: contract.tradingClass ?? null,
+      exchange: contract.exchange ?? null,
+      currency: contract.currency ?? null,
+    },
+    bid, ask, mid, marketDataType, requestedMarketDataType, requestId, generation,
+    bidReceivedAt, askReceivedAt,
+    marketTimestamp: readCaptureTimestamp(input.marketTimestamp),
+  };
+}
+
+function readJournalPopEstimate(estimate, strike, origin, model) {
+  const value = readCaptureNumber(estimate?.value);
+  if (value == null || value < 0 || value > 1 || readCaptureNumber(estimate?.strike) !== strike ||
+      estimate?.origin !== origin || estimate?.model !== model) return null;
+  return { value, origin, model, strike };
+}
+
+function readJournalPopAttribution(strikeRow, strike, expectedMove) {
+  const yahoo = readJournalPopEstimate(strikeRow.popEstimates?.yahoo, strike, "yahoo_same_strike", "yahoo_scanner");
+  const ibkrExpectedMove = expectedMove > 0 ? readJournalPopEstimate(
+    strikeRow.popEstimates?.ibkrExpectedMove, strike,
+    "dashboard_model_on_ibkr_expected_move", "estimateShortPutPopFromExpectedMove"
+  ) : null;
+  // Reprend le choix affiché pour la jambe IBKR, avec Yahoo en repli au même strike.
+  return { primary: ibkrExpectedMove ?? yahoo, estimates: { yahoo, ibkrExpectedMove } };
+}
+
+function requiresValidatedJournalQuote(candidate, strikeRow, captureSource) {
+  return Object.hasOwn(strikeRow, "validatedQuote") || Object.hasOwn(strikeRow, "popEstimates") ||
+    (captureSource === "ibkr_auto_final" && (candidate?.source === "IBKR" ||
+      candidate?.optionsSource === "IBKR live" || Boolean(candidate?.ibkrDirect)));
+}
+
 function normalizeRecord(candidate, strikeMode, scanTimestamp, scanSessionId = null, options = {}) {
   const strikeRow = getStrikeRow(candidate, strikeMode);
   const strike = toNumberOrNull(strikeRow?.strike);
@@ -923,6 +1016,12 @@ function normalizeRecord(candidate, strikeMode, scanTimestamp, scanSessionId = n
   const expiration = normalizeExpiration(options.selectedExpiration)
     ? selectedExpiration
     : candidateExpiration;
+  const captureSource = options.captureSource == null ? null : String(options.captureSource).trim() || null;
+  const requiresQuote = requiresValidatedJournalQuote(candidate, strikeRow, captureSource);
+  const validatedQuote = requiresQuote ? readValidatedJournalQuote(strikeRow, symbol, expiration, strike) : null;
+  if (requiresQuote && (!validatedQuote || !String(scanSessionId ?? "").trim())) return null;
+  const expectedMove = getExpectedMove(candidate);
+  const popAttribution = validatedQuote ? readJournalPopAttribution(strikeRow, strike, expectedMove) : null;
   const expirationCohort = formatExpirationCohort(expiration);
   const dteAtScan =
     toNumberOrNull(options.dteAtScan) ??
@@ -933,8 +1032,6 @@ function normalizeRecord(candidate, strikeMode, scanTimestamp, scanSessionId = n
     toNumberOrNull(candidate?.rank) ??
     toNumberOrNull(candidate?.yahooRank) ??
     null;
-  const captureSource =
-    options.captureSource == null ? null : String(options.captureSource).trim() || null;
 
   // Phase 2 — snapshot at scan time
   const spot = getSpotAtScan(candidate);
@@ -948,15 +1045,13 @@ function normalizeRecord(candidate, strikeMode, scanTimestamp, scanSessionId = n
   const snapshotAtScan = computeSnapshotAtScan(spot, strike, lowerBound, premium);
 
   // Phase 3 — stress at scan time
-  const expectedMove = getExpectedMove(candidate);
   const support =
     toNumberOrNull(candidate?.support) ??
     toNumberOrNull(candidate?.supportResistance?.support) ??
     null;
-  const popEstimate =
-    toNumberOrNull(strikeRow?.popEstimate) ??
-    toNumberOrNull(strikeRow?.popProfitEstimated) ??
-    null;
+  const popEstimate = popAttribution
+    ? popAttribution.primary?.value ?? null
+    : toNumberOrNull(strikeRow?.popEstimate) ?? toNumberOrNull(strikeRow?.popProfitEstimated);
   const stressAtScan = computeStressAtScan(
     spot, strike, premium,
     toNumberOrNull(strikeRow?.bid),
@@ -983,7 +1078,7 @@ function normalizeRecord(candidate, strikeMode, scanTimestamp, scanSessionId = n
     portfolioMode: options.portfolioMode ?? candidate?.portfolioMode ?? null,
     strikeLegUsed: strikeMode === "safe" ? "safe" : strikeMode === "aggressive" ? "aggressive" : null,
     optionSource:
-      candidate?.source === "IBKR" || candidate?.optionsSource === "IBKR live"
+      validatedQuote || candidate?.source === "IBKR" || candidate?.optionsSource === "IBKR live"
         ? "IBKR live"
         : candidate?.raw != null
         ? "Yahoo"
@@ -994,7 +1089,7 @@ function normalizeRecord(candidate, strikeMode, scanTimestamp, scanSessionId = n
     source: {
       yahoo: candidate?.techniqueSource === "Yahoo" || Boolean(candidate?.raw),
       ibkrValidated:
-        Boolean(candidate?.ibkrDirect) ||
+        Boolean(validatedQuote || candidate?.ibkrDirect) ||
         candidate?.optionsSource === "IBKR live" ||
         candidate?.source === "IBKR",
     },
@@ -1013,7 +1108,7 @@ function normalizeRecord(candidate, strikeMode, scanTimestamp, scanSessionId = n
     },
     underlying: {
       spotAtScan: getSpotAtScan(candidate),
-      expectedMove: getExpectedMove(candidate),
+      expectedMove,
       lowerBound: getLowerBound(candidate),
     },
     strike: (() => {
@@ -1046,7 +1141,7 @@ function normalizeRecord(candidate, strikeMode, scanTimestamp, scanSessionId = n
         premiumSource,
         bid: toNumberOrNull(strikeRow?.bid),
         ask: toNumberOrNull(strikeRow?.ask),
-        mid: toNumberOrNull(strikeRow?.mid),
+        mid: validatedQuote?.mid ?? toNumberOrNull(strikeRow?.mid),
         spread: toNumberOrNull(strikeRow?.spread),
         spreadPct:
           toNumberOrNull(strikeRow?.spreadPct) ??
@@ -1054,10 +1149,13 @@ function normalizeRecord(candidate, strikeMode, scanTimestamp, scanSessionId = n
           null,
         annualizedYield: toNumberOrNull(strikeRow?.annualizedYield),
         targetPremium: toNumberOrNull(candidate?.targetPremium ?? candidate?.minPremium),
-        popEstimate:
-          toNumberOrNull(strikeRow?.popEstimate) ??
-          toNumberOrNull(strikeRow?.popProfitEstimated) ??
-          null,
+        popEstimate,
+        ...(popAttribution && {
+          popOrigin: popAttribution.primary?.origin ?? null,
+          popModel: popAttribution.primary?.model ?? null,
+          popStrike: popAttribution.primary?.strike ?? null,
+          popEstimates: popAttribution.estimates,
+        }),
       };
     })(),
     context: {
@@ -1146,6 +1244,8 @@ function normalizeRecord(candidate, strikeMode, scanTimestamp, scanSessionId = n
       strikeMode,
       scanTimestamp,
       strikeRow,
+      validatedQuote,
+      popAttribution,
     }),
     technicalSnapshot: buildTechnicalSnapshot({
       candidate,
@@ -4748,6 +4848,7 @@ export function createWheelValidationService(options = {}) {
       missingMode: 0,
       duplicate: 0,
       invalidCandidate: 0,
+      invalidValidatedQuote: 0,
     };
     const sampleSkipped = [];
     const pushSampleSkipped = (candidate, reason) => {
@@ -4785,6 +4886,11 @@ export function createWheelValidationService(options = {}) {
       if (strike == null) {
         skippedReasons.missingStrike += 1;
         pushSampleSkipped(candidate, `missingStrike:${strikeMode}`);
+        return;
+      }
+      if (requiresValidatedJournalQuote(candidate, strikeRow, String(options.captureSource ?? "").trim())) {
+        skippedReasons.invalidValidatedQuote += 1;
+        pushSampleSkipped(candidate, `invalidValidatedQuote:${strikeMode}`);
         return;
       }
       const premium =
@@ -5387,7 +5493,8 @@ export function createWheelValidationService(options = {}) {
       if (uniqueRecords.length > 0) {
         journal.records.push(...uniqueRecords);
         journal.updatedAt = new Date().toISOString();
-        await store.save(journal);
+        if (typeof store.appendRecords === "function") await store.appendRecords(uniqueRecords);
+        else await store.save(journal);
         await persistMarketContextSnapshotForCapture(uniqueRecords, marketContextSnapshot);
       }
 

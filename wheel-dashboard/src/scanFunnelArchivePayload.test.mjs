@@ -28,6 +28,54 @@ function eventFor(payload, symbol, stage) {
   return payload.events.find((e) => e.symbol === symbol && e.stage === stage);
 }
 
+test("partition de session — les erreurs et les délais ne deviennent pas des rejets financiers", () => {
+  const payload = buildScanFunnelArchivePayload({
+    scanSessionId: "archive-ibkr-failed",
+    ibkrDirectSentTickers: ["STALE"],
+    funnelRows: ["ERR", "TIME", "MISS", "CONFLICT", "FIN", "STALE"].map((ticker) => ({
+      ticker, sentIbkr: true, ibkrStatus: "rejected",
+    })),
+    ibkrDirectResult: {
+      shortlist: [{ symbol: "CONFLICT" }],
+      rejected: [{ symbol: "ERR", status: "error" }, { symbol: "TIME", status: "timeout" }],
+      integrity: {
+        bySymbol: {
+          ERR: { category: "error", reason: "ibkr_unavailable" },
+          TIME: { category: "timeout", reason: "ticker_timeout" },
+          MISS: { category: "noVerdict", reason: "batch_request_failed" },
+          CONFLICT: { category: "integrityConflict", reason: "contradictory_retained_rows" },
+          FIN: { category: "confirmedFinancialRejected", reason: "spread" },
+        },
+      },
+    },
+  });
+  assert.equal(payload.counts.ibkrSentCount, 5);
+  assert.equal(payload.counts.ibkrRetainedCount, 0);
+  assert.equal(payload.counts.ibkrRejectedCount, 1);
+  assert.equal(eventFor(payload, "ERR", "ibkr_sent").ibkrOutcome, "error");
+  assert.equal(eventFor(payload, "TIME", "ibkr_sent").ibkrOutcome, "timeout");
+  assert.equal(eventFor(payload, "MISS", "ibkr_sent").reason, "batch_request_failed");
+  assert.equal(eventFor(payload, "CONFLICT", "ibkr_sent").ibkrOutcome, "integrityConflict");
+  assert.equal(eventFor(payload, "FIN", "ibkr_rejected").reason, "spread");
+  assert.equal(eventFor(payload, "STALE", "ibkr_sent"), undefined);
+});
+
+test("partition de session — le plafond des événements préserve le nombre exact de tentatives", () => {
+  const tickers = Array.from({ length: 400 }, (_, index) => `S${index}`);
+  const payload = buildScanFunnelArchivePayload({
+    scanSessionId: "archive-ibkr-max",
+    displayedSymbols: tickers,
+    ibkrDirectResult: {
+      shortlist: tickers.map((symbol) => ({ symbol })),
+      integrity: { bySymbol: Object.fromEntries(tickers.map((symbol) => [symbol, { category: "confirmedRetained" }])) },
+    },
+  });
+  assert.equal(payload.events.length, MAX_FUNNEL_EVENTS);
+  assert.ok(payload.events.filter((event) => event.stage === "ibkr_sent").length < 400);
+  assert.equal(payload.counts.ibkrSentCount, 400);
+  assert.equal(payload.counts.ibkrRetainedCount, 400);
+});
+
 test("fixture — SOFI ui_displayed / RIOT crypto_blocked / XYZ yahoo_rejected", () => {
   const payload = buildScanFunnelArchivePayload(fixtureSources());
   assert.equal(payload.scanSessionId, "scan-fixture");

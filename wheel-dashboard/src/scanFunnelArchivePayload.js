@@ -13,7 +13,7 @@
  *   ibkr_sent · ibkr_rejected · ibkr_retained · ui_lost · ui_displayed
  */
 
-import { classifyYahooMotif } from "./tickerPipelineDiagnostic.js";
+import { classifyYahooMotif, readFunnelIbkrVerdict } from "./tickerPipelineDiagnostic.js";
 
 export const MAX_FUNNEL_EVENTS = 800;
 
@@ -138,6 +138,8 @@ function resolveUiLostReason(sym, sources) {
  */
 function buildEvents(sources) {
   const cryptoSet = new Set(toSymbolList(sources.cryptoBlockedRemovedSymbols));
+  const ibkrResult = sources.ibkrDirectResult;
+  const ibkrPartition = ibkrResult?.integrity?.bySymbol;
   // Dédup global par "SYMBOL stage" : une ligne par couple max.
   const seen = new Set();
   const events = [];
@@ -158,6 +160,16 @@ function buildEvents(sources) {
       sentToIbkr: extra.sentToIbkr ?? null,
       ibkrOutcome: extra.ibkrOutcome ?? null,
       metadata: extra.metadata ?? null,
+    });
+  };
+
+  const pushIbkrSent = (symbol, rank) => {
+    const verdict = readFunnelIbkrVerdict(ibkrResult, symbol);
+    push(symbol, "ibkr_sent", {
+      rank,
+      sentToIbkr: true,
+      ibkrOutcome: verdict?.status,
+      reason: verdict?.reason,
     });
   };
 
@@ -186,8 +198,11 @@ function buildEvents(sources) {
     const sym = normalizeSymbol(row?.ticker ?? row?.symbol);
     if (!sym) continue;
     const rank = toFiniteOrNull(row?.yahooRank);
-    const sentIbkr = row?.sentIbkr === true;
-    const status = String(row?.ibkrStatus ?? "").trim().toLowerCase();
+    const verdict = readFunnelIbkrVerdict(ibkrResult, sym);
+    const sentIbkr = ibkrPartition ? verdict != null : row?.sentIbkr === true;
+    const status = ibkrPartition
+      ? verdict?.status
+      : String(row?.ibkrStatus ?? "").trim().toLowerCase();
 
     const explicitlyNotReturned = row?.yahooReturned === false;
     const treatAsYahooReturned =
@@ -200,15 +215,15 @@ function buildEvents(sources) {
     if (treatAsYahooReturned) {
       push(sym, "yahoo_returned", { rank });
     }
-    if (sentIbkr || row?.testedIbkr === true) {
-      push(sym, "ibkr_sent", { rank, sentToIbkr: true });
+    if (sentIbkr || (!ibkrPartition && row?.testedIbkr === true)) {
+      pushIbkrSent(sym, rank);
     }
     if (status === "rejected") {
       push(sym, "ibkr_rejected", {
         rank,
         sentToIbkr: true,
         ibkrOutcome: "rejected",
-        reason: resolveIbkrRejectReason(row),
+        reason: verdict?.reason ?? resolveIbkrRejectReason(row),
       });
     } else if (status === "retained") {
       push(sym, "ibkr_retained", {
@@ -221,25 +236,29 @@ function buildEvents(sources) {
   }
 
   // 5. IBKR direct (fallback / complément quand funnelRows incomplet)
-  for (const sym of toSymbolList(sources.ibkrDirectSentTickers)) {
-    push(sym, "ibkr_sent", { sentToIbkr: true });
+  const sentSymbols = ibkrPartition ? Object.keys(ibkrPartition) : toSymbolList(sources.ibkrDirectSentTickers);
+  for (const sym of sentSymbols) {
+    pushIbkrSent(sym);
   }
-  const ibkrResult = sources.ibkrDirectResult && typeof sources.ibkrDirectResult === "object"
-    ? sources.ibkrDirectResult
-    : null;
   if (ibkrResult) {
     for (const r of Array.isArray(ibkrResult.shortlist) ? ibkrResult.shortlist : []) {
-      push(r?.symbol ?? r?.ticker, "ibkr_retained", {
+      const symbol = r?.symbol ?? r?.ticker;
+      if (ibkrPartition && readFunnelIbkrVerdict(ibkrResult, symbol)?.status !== "retained") continue;
+      push(symbol, "ibkr_retained", {
         sentToIbkr: true,
         ibkrOutcome: "retained",
         metadata: extractIbkrRetainedMetadata(r),
       });
     }
     for (const r of Array.isArray(ibkrResult.rejected) ? ibkrResult.rejected : []) {
-      push(r?.symbol ?? r?.ticker, "ibkr_rejected", {
+      const symbol = r?.symbol ?? r?.ticker;
+      const verdict = readFunnelIbkrVerdict(ibkrResult, symbol);
+      const rawStatus = String(r?.status ?? "").trim().toLowerCase();
+      if (ibkrPartition ? verdict?.status !== "rejected" : ["error", "timeout"].includes(rawStatus)) continue;
+      push(symbol, "ibkr_rejected", {
         sentToIbkr: true,
         ibkrOutcome: "rejected",
-        reason: resolveIbkrRejectReason(r),
+        reason: verdict?.reason ?? resolveIbkrRejectReason(r),
       });
     }
   }
@@ -461,15 +480,13 @@ export function buildScanFunnelArchivePayload(sources = {}) {
     sources.counts && typeof sources.counts === "object" ? sources.counts : {};
   const counts = { ...derived, ...providedCounts };
 
-  // Phase 1C-c : les counts terminaux du funnel IBKR/UI doivent TOUJOURS refléter
-  // les events finaux après priorisation. Sinon un count fourni périmé (ex.
-  // ibkrRetainedCount venant de lastScanPoolMeta, encore à 0/null au moment de la
-  // capture) écrase la réalité et le résumé session affiche ibkr_retained_count=0
-  // alors que les events ibkr_retained existent. Les autres counts fournis
-  // (preIbkrCount, yahooSentCount, journalPopCaptured, …) restent intacts.
-  counts.ibkrSentCount = derived.ibkrSentCount;
-  counts.ibkrRetainedCount = derived.ibkrRetainedCount;
-  counts.ibkrRejectedCount = derived.ibkrRejectedCount;
+  // Le résumé de session est exhaustif même si le détail des événements atteint son plafond.
+  // En absence d'une partition canonique, conserver les compteurs historiques dérivés des événements.
+  const bySymbol = sources.ibkrDirectResult?.integrity?.bySymbol;
+  const partition = bySymbol ? Object.values(bySymbol) : null;
+  counts.ibkrSentCount = partition?.length ?? derived.ibkrSentCount;
+  counts.ibkrRetainedCount = partition?.filter((row) => row.category === "confirmedRetained").length ?? derived.ibkrRetainedCount;
+  counts.ibkrRejectedCount = partition?.filter((row) => row.category === "confirmedFinancialRejected").length ?? derived.ibkrRejectedCount;
   counts.uiDisplayedCount = derived.uiDisplayedCount;
 
   const metadata = sanitizeMetadata(sources.metadata);

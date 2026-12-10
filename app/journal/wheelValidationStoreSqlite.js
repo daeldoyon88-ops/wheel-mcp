@@ -659,7 +659,7 @@ export function createWheelValidationStoreSqlite(options = {}) {
     };
   }
 
-  async function save(journal) {
+  async function save(journal, { insertOnly = false } = {}) {
     await ensureInitialized();
     const conn = ensureDbSync();
     const records = Array.isArray(journal?.records) ? journal.records : [];
@@ -735,7 +735,7 @@ export function createWheelValidationStoreSqlite(options = {}) {
         @safe_strike_iv_at_scan, @iv_hv_ratio_at_scan, @iv_hv_edge_at_scan,
         @option_quote_snapshot_json, @technical_snapshot_json, @market_context_snapshot_json,
         @rawJson, @createdAt, @updatedAt
-      ) ON CONFLICT(id) DO UPDATE SET
+      ) ${insertOnly ? "" : `ON CONFLICT(id) DO UPDATE SET
         scanSessionId=excluded.scanSessionId,
         scanTimestamp=excluded.scanTimestamp,
         scanDate=excluded.scanDate,
@@ -867,7 +867,7 @@ export function createWheelValidationStoreSqlite(options = {}) {
         market_context_snapshot_json=excluded.market_context_snapshot_json,
         rawJson=excluded.rawJson,
         createdAt=COALESCE(wheel_validation_records.createdAt, excluded.createdAt),
-        updatedAt=excluded.updatedAt
+        updatedAt=excluded.updatedAt`}
     `);
     conn.exec("BEGIN");
     try {
@@ -890,6 +890,10 @@ export function createWheelValidationStoreSqlite(options = {}) {
       updatedAt: journal?.updatedAt ?? nowIso,
       records,
     };
+  }
+
+  async function appendRecords(records) {
+    return save({ records }, { insertOnly: true });
   }
 
   async function insertMarketContextSnapshot(snapshot) {
@@ -1088,6 +1092,7 @@ export function createWheelValidationStoreSqlite(options = {}) {
   return {
     load,
     save,
+    appendRecords,
     sqlitePath,
     jsonPath,
     insertMarketContextSnapshot,

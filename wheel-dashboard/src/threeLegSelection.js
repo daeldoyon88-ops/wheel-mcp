@@ -54,6 +54,13 @@ function vetoForMode(mode, { earningsRisk = false, definitiveRejections = null }
   return { veto: false, vetoCode: null };
 }
 
+export function resolveThreeLegR1Veto(row, mode) {
+  return vetoForMode(mode, {
+    earningsRisk: rowHasEarningsVeto(row),
+    definitiveRejections: readDefinitiveRejections(row?.recommendationDiagnostics?.definitiveRejections),
+  });
+}
+
 function nativeResolutionFromRow(row) {
   if (row?.balancedResolution && typeof row.balancedResolution === "object") {
     return row.balancedResolution;

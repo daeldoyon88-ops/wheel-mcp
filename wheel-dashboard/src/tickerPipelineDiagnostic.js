@@ -721,6 +721,24 @@ export function buildPreIbkrCutTickerList(sources = {}, opts = {}) {
   return rows.slice(0, limit);
 }
 
+const FUNNEL_STATUS_BY_VERDICT = Object.freeze({
+  confirmedRetained: "retained",
+  confirmedFinancialRejected: "rejected",
+  error: "error",
+  timeout: "timeout",
+  noVerdict: "noVerdict",
+  integrityConflict: "integrityConflict",
+});
+
+export function readFunnelIbkrVerdict(result, rawSymbol) {
+  const bySymbol = result?.integrity?.bySymbol;
+  const symbol = normalizeSym(rawSymbol);
+  if (!bySymbol || !Object.hasOwn(bySymbol, symbol)) return null;
+  const verdict = bySymbol[symbol];
+  if (!Object.hasOwn(FUNNEL_STATUS_BY_VERDICT, verdict?.category)) return null;
+  return { status: FUNNEL_STATUS_BY_VERDICT[verdict.category], reason: verdict.reason ?? null };
+}
+
 /**
  * Funnel complet « Yahoo → IBKR » par symbole (lecture seule, aucun filtre de la sélection).
  *
@@ -740,7 +758,7 @@ export function buildPreIbkrCutTickerList(sources = {}, opts = {}) {
  *   inShortlist: boolean,
  *   sentIbkr: boolean,
  *   testedIbkr: boolean,
- *   ibkrStatus: "retained"|"rejected"|"error"|"nonTested",
+ *   ibkrStatus: "retained"|"rejected"|"error"|"timeout"|"noVerdict"|"integrityConflict"|"nonTested",
  *   stageLost: string|null,
  *   reason: string,
  * }>}
@@ -755,6 +773,7 @@ export function buildYahooIbkrFunnel(sources = {}, opts = {}) {
     ? sources.yahooReturnedCandidates
     : [];
   const ibkrResult = sources.ibkrDirectResult || null;
+  const hasIbkrPartition = Boolean(ibkrResult?.integrity?.bySymbol);
 
   /** @type {Map<string, { rankBeforeLimit: number|null, watchlistScore: number|null, keptBeforeLimit: boolean, reason: string|null }>} */
   const topBySym = new Map();
@@ -801,13 +820,18 @@ export function buildYahooIbkrFunnel(sources = {}, opts = {}) {
   );
   /** @type {Map<string, string>} */
   const rejectedBySym = new Map();
+  /** @type {Map<string, string>} */
+  const errorBySym = new Map();
   for (const r of Array.isArray(ibkrResult?.rejected) ? ibkrResult.rejected : []) {
     const sym = normalizeSym(r?.symbol || r?.ticker);
     if (!sym) continue;
-    rejectedBySym.set(sym, ibkrRejectReason(r) || "Rejeté par IBKR");
+    const reason = ibkrRejectReason(r);
+    if (["error", "timeout"].includes(String(r?.status ?? "").trim().toLowerCase())) {
+      errorBySym.set(sym, reason || "Erreur IBKR");
+    } else {
+      rejectedBySym.set(sym, reason || "Rejeté par IBKR");
+    }
   }
-  /** @type {Map<string, string>} */
-  const errorBySym = new Map();
   for (const r of Array.isArray(ibkrResult?.errors) ? ibkrResult.errors : []) {
     const sym = normalizeSym(r?.symbol || r?.ticker);
     if (!sym) continue;
@@ -823,6 +847,7 @@ export function buildYahooIbkrFunnel(sources = {}, opts = {}) {
   for (const sym of retainedSet) allSymbols.add(sym);
   for (const sym of rejectedBySym.keys()) allSymbols.add(sym);
   for (const sym of errorBySym.keys()) allSymbols.add(sym);
+  for (const sym of Object.keys(ibkrResult?.integrity?.bySymbol ?? {})) allSymbols.add(sym);
   for (const sym of Object.keys(sources.yahooRejectedBySymbol || {})) allSymbols.add(normalizeSym(sym));
   for (const sym of Object.keys(sources.yahooErrorsBySymbol || {})) allSymbols.add(normalizeSym(sym));
 
@@ -833,17 +858,22 @@ export function buildYahooIbkrFunnel(sources = {}, opts = {}) {
 
     const inTop250 = top != null;
     const inShortlist = top ? top.keptBeforeLimit : shortlistSet.has(sym);
-    const sentIbkr = sentSet.has(sym);
-    const testedIbkr = sentIbkr || testedSet.has(sym);
+    const verdict = readFunnelIbkrVerdict(ibkrResult, sym);
+    const sentIbkr = hasIbkrPartition ? verdict != null : sentSet.has(sym);
+    const testedIbkr = hasIbkrPartition
+      ? verdict?.status === "retained" || verdict?.status === "rejected"
+      : sentIbkr || testedSet.has(sym);
     const yahooReturned = yahooBySym.has(sym);
 
     const yahooRank = top?.rankBeforeLimit ?? yh?.rank ?? null;
     const yahooScore = top?.watchlistScore ?? yh?.score ?? null;
 
-    let ibkrStatus = "nonTested";
-    if (retainedSet.has(sym)) ibkrStatus = "retained";
-    else if (rejectedBySym.has(sym)) ibkrStatus = "rejected";
-    else if (errorBySym.has(sym)) ibkrStatus = "error";
+    let ibkrStatus = verdict?.status ?? "nonTested";
+    if (!hasIbkrPartition) {
+      if (retainedSet.has(sym)) ibkrStatus = "retained";
+      else if (errorBySym.has(sym)) ibkrStatus = "error";
+      else if (rejectedBySym.has(sym)) ibkrStatus = "rejected";
+    }
 
     let stageLost = null;
     let reason = "";
@@ -887,13 +917,19 @@ export function buildYahooIbkrFunnel(sources = {}, opts = {}) {
       yahooMotif = classifyYahooMotif({ requested: true, returned: true });
     } else if (ibkrStatus === "rejected") {
       stageLost = "ibkr_rejected";
-      reason = rejectedBySym.get(sym) || "Rejeté par IBKR";
+      reason = verdict?.reason || rejectedBySym.get(sym) || "Rejet financier IBKR";
     } else if (ibkrStatus === "error") {
       stageLost = "ibkr_error";
-      reason = errorBySym.get(sym) || "Erreur IBKR";
-    } else if (ibkrStatus === "nonTested" && testedIbkr) {
+      reason = verdict?.reason || errorBySym.get(sym) || "Erreur technique IBKR";
+    } else if (ibkrStatus === "timeout") {
+      stageLost = "ibkr_timeout";
+      reason = verdict?.reason || "Délai IBKR dépassé";
+    } else if (ibkrStatus === "integrityConflict") {
+      stageLost = "ibkr_integrity_conflict";
+      reason = verdict?.reason || "Conflit des verdicts IBKR";
+    } else if (ibkrStatus === "noVerdict" || (ibkrStatus === "nonTested" && testedIbkr)) {
       stageLost = "ibkr_no_result";
-      reason = "Envoyé à IBKR mais ni shortlist ni rejected enregistré";
+      reason = verdict?.reason || "Aucun verdict IBKR enregistré";
     } else if (ibkrStatus === "retained") {
       stageLost = null;
       reason = "Retenu IBKR";
@@ -944,6 +980,9 @@ export function summarizeYahooIbkrFunnel(rows) {
     retained: 0,
     rejected: 0,
     error: 0,
+    timeout: 0,
+    noVerdict: 0,
+    integrityConflict: 0,
     nonTested: 0,
   };
   for (const r of list) {
@@ -954,6 +993,9 @@ export function summarizeYahooIbkrFunnel(rows) {
     if (r.ibkrStatus === "retained") counts.retained += 1;
     else if (r.ibkrStatus === "rejected") counts.rejected += 1;
     else if (r.ibkrStatus === "error") counts.error += 1;
+    else if (r.ibkrStatus === "timeout") counts.timeout += 1;
+    else if (r.ibkrStatus === "noVerdict") counts.noVerdict += 1;
+    else if (r.ibkrStatus === "integrityConflict") counts.integrityConflict += 1;
     else counts.nonTested += 1;
   }
   return counts;

@@ -197,9 +197,9 @@ function fieldPresent(snapshot, key) {
  * @param {string} params.scanTimestamp
  * @param {object|null} params.strikeRow
  */
-export function buildOptionQuoteSnapshot({ candidate, strikeMode, scanTimestamp, strikeRow }) {
+export function buildOptionQuoteSnapshot({ candidate, strikeMode, scanTimestamp, strikeRow, validatedQuote, popAttribution }) {
   const symbol = String(candidate?.symbol ?? candidate?.ticker ?? "").trim().toUpperCase() || null;
-  const expiration = pickFirst(
+  const expiration = validatedQuote?.contract.expiration ?? pickFirst(
     candidate?.expiration,
     candidate?.targetExpiration,
     candidate?.selectedExpiration,
@@ -207,18 +207,22 @@ export function buildOptionQuoteSnapshot({ candidate, strikeMode, scanTimestamp,
     candidate?.ibkrDirect?.raw?.expiration
   );
   const strike = toNum(strikeRow?.strike);
-  const primarySource = resolvePrimarySource(candidate);
-  const ibkrSelection = getIbkrStrikeSelection(candidate, strikeMode);
-  const ibkrPutRow =
+  const primarySource = validatedQuote ? "IBKR" : resolvePrimarySource(candidate);
+  // Une cotation validée vient exclusivement de la jambe retenue. La recherche
+  // par strike reste réservée au format historique sans preuve de cotation.
+  const ibkrSelection = validatedQuote ? null : getIbkrStrikeSelection(candidate, strikeMode);
+  const ibkrPutRow = validatedQuote ? null : (
     strikeMode === "safe"
       ? candidate?.ibkrSafePutRow ?? findPutRowByStrike(candidate, strike)
-      : candidate?.ibkrAggressivePutRow ?? findPutRowByStrike(candidate, strike);
+      : candidate?.ibkrAggressivePutRow ?? findPutRowByStrike(candidate, strike)
+  );
 
-  const ibkrUsed = isIbkrCandidate(candidate);
-  const ibkrStrikeRow =
+  const ibkrUsed = Boolean(validatedQuote) || isIbkrCandidate(candidate);
+  const ibkrStrikeRow = validatedQuote ?? (
     ibkrSelection && ibkrPutRow
       ? { ...ibkrPutRow, ...ibkrSelection }
-      : ibkrSelection ?? ibkrPutRow ?? null;
+      : ibkrSelection ?? ibkrPutRow ?? null
+  );
 
   const bid = pickFirstNumber(
     ibkrUsed ? ibkrStrikeRow?.bid : null,
@@ -245,13 +249,13 @@ export function buildOptionQuoteSnapshot({ candidate, strikeMode, scanTimestamp,
       toNum(strikeRow?.mid) ??
       toNum(ibkrStrikeRow?.mid)
   );
-  const spreadAbs = pickFirstNumber(
+  const spreadAbs = validatedQuote ? spreadFromRow.spreadAbs : pickFirstNumber(
     toNum(strikeRow?.spread),
     toNum(strikeRow?.liquidity?.absoluteSpread),
     toNum(ibkrStrikeRow?.spread),
     spreadFromRow.spreadAbs
   );
-  const spreadPct = pickFirstNumber(
+  const spreadPct = validatedQuote ? spreadFromRow.spreadPct : pickFirstNumber(
     toNum(strikeRow?.spreadPct),
     toNum(strikeRow?.liquidity?.spreadPct),
     toNum(ibkrStrikeRow?.spreadPct),
@@ -289,7 +293,7 @@ export function buildOptionQuoteSnapshot({ candidate, strikeMode, scanTimestamp,
     ibkrPutRow?.putOpenInterest
   );
 
-  const quoteTimestamp = pickFirst(
+  const quoteTimestamp = validatedQuote ? validatedQuote.marketTimestamp : pickFirst(
     ibkrStrikeRow?.quoteTimestamp,
     ibkrStrikeRow?.quoteTime,
     candidate?.ibkrDirect?.scanCompletedAt,
@@ -322,7 +326,9 @@ export function buildOptionQuoteSnapshot({ candidate, strikeMode, scanTimestamp,
   const premiumYieldPct =
     premiumUsed != null && strike != null && strike > 0 ? (premiumUsed / strike) * 100 : null;
 
-  const popEstimate = pickFirst(strikeRow?.popEstimate, strikeRow?.popProfitEstimated);
+  const popEstimate = popAttribution
+    ? popAttribution.primary?.value ?? null
+    : pickFirst(strikeRow?.popEstimate, strikeRow?.popProfitEstimated);
   const dteAtScan = pickFirst(candidate?.dteAtScan, candidate?.dteDays);
 
   const freshness = assessFreshness(quoteTimestamp, scanTimestamp);
@@ -344,7 +350,7 @@ export function buildOptionQuoteSnapshot({ candidate, strikeMode, scanTimestamp,
     expiration: expiration ?? null,
     strike,
     dteAtScan: toNum(dteAtScan),
-    contract: {
+    contract: validatedQuote?.contract ?? {
       conId: pickFirstNumber(ibkrStrikeRow?.conId, strikeRow?.conId),
       localSymbol: pickFirstText(ibkrStrikeRow?.localSymbol, strikeRow?.localSymbol),
       tradingClass: pickFirstText(ibkrStrikeRow?.tradingClass, strikeRow?.tradingClass),
@@ -361,6 +367,14 @@ export function buildOptionQuoteSnapshot({ candidate, strikeMode, scanTimestamp,
       spreadAbs: spreadAbs ?? null,
       spreadPct: spreadPct ?? null,
       quoteTimestamp: normalizeIso(quoteTimestamp),
+      ...(validatedQuote && {
+        marketDataType: validatedQuote.marketDataType,
+        requestedMarketDataType: validatedQuote.requestedMarketDataType,
+        requestId: validatedQuote.requestId,
+        generation: validatedQuote.generation,
+        bidReceivedAt: validatedQuote.bidReceivedAt,
+        askReceivedAt: validatedQuote.askReceivedAt,
+      }),
       scanTimestamp: normalizeIso(scanTimestamp),
       isStale: freshness.isStale,
       staleReason: freshness.staleReason,
@@ -390,7 +404,7 @@ export function buildOptionQuoteSnapshot({ candidate, strikeMode, scanTimestamp,
       underlyingPriceAtScan: spot ?? null,
       underlyingBid: pickFirst(getIbkrRoot(candidate)?.underlyingBid, candidate?.underlyingBid) ?? null,
       underlyingAsk: pickFirst(getIbkrRoot(candidate)?.underlyingAsk, candidate?.underlyingAsk) ?? null,
-      underlyingTimestamp:
+      underlyingTimestamp: validatedQuote ? null :
         normalizeIso(
           pickFirst(
             getIbkrRoot(candidate)?.scanCompletedAt,
@@ -407,7 +421,12 @@ export function buildOptionQuoteSnapshot({ candidate, strikeMode, scanTimestamp,
       lowerBound: lowerBound ?? null,
       upperBound: upperBound ?? null,
       popEstimate: popEstimate ?? null,
-      popSource: popEstimate != null ? "internal_model" : null,
+      popSource: popAttribution?.primary?.origin ?? null,
+      ...(popAttribution && {
+        popModel: popAttribution.primary?.model ?? null,
+        popStrike: popAttribution.primary?.strike ?? null,
+        popEstimates: popAttribution.estimates,
+      }),
     },
     dataConfidence,
     missingFields: [],

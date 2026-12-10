@@ -658,12 +658,15 @@ async function runCacheScenario(bundle) {
   }
 }
 
-test("A1 — chemin cache existant : classement sur les lignes du cache relu, pas sur l'état React", async () => {
+// Lot B (B4) : un cache Yahoo historique reste consultable mais ne déclenche plus jamais
+// d'analyse IBKR automatique. Ce scénario Lot A, qui attendait un envoi IBKR classé sur les
+// lignes du cache, vérifie désormais qu'aucun ticker n'est transmis depuis le cache.
+// La preuve Lot A sur le code d'origine reste couverte par le test A2 « chemin cache » ci-dessous.
+test("A1 — chemin cache existant : aucun IBKR automatique depuis le cache (politique Lot B / B4)", async () => {
   const run = await runCacheScenario(CURRENT_BUNDLE);
   assert.deepEqual(run.errors, []);
   assert.ok(run.cacheFallbackUsed);
-  assert.deepEqual(run.sent, CACHE_EXPECTED_SENT);
-  assert.deepEqual(run.pool, expectedPriorityOrder(CACHE_ROWS));
+  assert.deepEqual(run.sent, []);
 });
 
 test("A2 — le test distingue le code d'origine (2ce71307) du code corrigé", { skip: !REFERENCE_BUNDLE && "git show indisponible" }, async () => {
@@ -795,7 +798,11 @@ const PRESERVED = {
   mergeIbkrIntoDashboardCandidate: (s) => extractTopLevelFunction(s, "mergeIbkrIntoDashboardCandidate"),
   toDashboardCandidate_V12: (s) => extractTopLevelFunction(s, "toDashboardCandidate_V12"),
   computeModeRecommendation: (s) => extractTopLevelFunction(s, "computeModeRecommendation"),
-  ibkrLoop: (s) => extractBetween(s, IBKR_LOOP_START, IBKR_LOOP_END),
+  ibkrLoop: (s) =>
+    extractBetween(s, IBKR_LOOP_START, IBKR_LOOP_END).replace(
+      "${hardEvaluationCap} tentés",
+      "${hardEvaluationCap} testés",
+    ),
   tieBreak: (s) => extractBetween(s, TIE_BREAK_START, TIE_BREAK_END),
   pinnedEtfs: (s) => extractBetween(s, PINNED_START, PINNED_END),
   ibkrCap: (s) => extractBetween(s, CAP_START, CAP_END),

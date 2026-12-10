@@ -27,6 +27,7 @@ import {
   buildWatchlistRejectedBySymbol,
   buildYahooErrorsBySymbol,
   buildYahooIbkrFunnel,
+  readFunnelIbkrVerdict,
   buildYahooRejectedBySymbol,
   isOtmRebuildRequired,
   normalizeTickerQueryForDiagnostic,
@@ -97,6 +98,35 @@ import {
   SAFE_BASE_PERIOD_MIN_PCT,
 } from "./capitalComboPortfolio.js";
 import { resolvePrincipalLegMarketState, selectPrincipalThreeLeg, selectPrincipalThreeLegFromRow } from "./threeLegSelection.js";
+import {
+  SCAN_DATA_STATUS,
+  applyIbkrProvenanceOverlay,
+  classifyIbkrVerdicts,
+  compactExpiration,
+  createScanSession,
+  formatIbkrVerdictCounts,
+  formatScanDataStatusLabel,
+  isRowActionableForSession,
+  isRowIndicativeForClosedMarket,
+  isContractFinanciallyEligibleNow,
+  resolveActionableSessionId,
+  resolveNyRegularSession,
+  resolveRowActionabilityReason,
+  sanitizeIbkrPayloadForVerdicts,
+  summarizeIbkrVerdicts,
+  createSessionBoundIbkrCaller,
+  IbkrSessionSupersededError,
+  validateIbkrRowForSession,
+  buildJournalAdmissibleRow,
+  isContractAdmissibleNow,
+  isTechnicalContextGuaranteed,
+  nextNyMarketBoundaryMs,
+  nextValidationExpiryMs,
+  projectExecutableRow,
+  resolveIbkrSessionOutcome,
+  CLOSED_MARKET_INDICATIVE_WARNING,
+  closedMarketIndicativeWarning,
+} from "./scanSessionIntegrity.js";
 import {
   formatCapBlockerReason,
   readCapitalOptimizerV2FlagsFromLocalStorage,
@@ -1029,6 +1059,20 @@ function dashboardCandidateHasYahooTechnicals(item) {
 
 /** Libellé honnête pour le badge technique (cartes IBKR ou fusion). */
 function techniqueBadgeLabel(item) {
+  const base = techniqueBadgeBaseLabel(item);
+  // Lot B : contexte technique réutilisé d'une autre session (panneau manuel) — provenance et
+  // date affichées ; jamais présenté comme appartenant à la nouvelle session.
+  const provenance = item?.technicalProvenance;
+  if (provenance?.reused !== true || base === "non disponible") return base;
+  const date = provenance.capturedAt
+    ? `${String(provenance.capturedAt).replace("T", " ").slice(0, 16)} UTC`
+    : "date inconnue";
+  const origin =
+    provenance.origin === "historical_cache" ? "cache historique" : `session ${provenance.sessionId ?? "?"}`;
+  return `${base} (réutilisé : ${origin}, ${date})`;
+}
+
+function techniqueBadgeBaseLabel(item) {
   const src = item?.techniqueSource;
   if (src === "Yahoo" && dashboardCandidateHasYahooTechnicals(item)) return "Yahoo";
   if (src === "Yahoo" && !dashboardCandidateHasYahooTechnicals(item)) return "non disponible";
@@ -1094,16 +1138,6 @@ function getManualIbkrTickersForSend({
   }
 
   return { tickers: watchlistSlice(), source: "watchlist" };
-}
-
-function formatScanSessionId(date = new Date()) {
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-  const hours = String(date.getHours()).padStart(2, "0");
-  const minutes = String(date.getMinutes()).padStart(2, "0");
-  const seconds = String(date.getSeconds()).padStart(2, "0");
-  return `${year}${month}${day}_${hours}${minutes}${seconds}`;
 }
 
 /**
@@ -3009,7 +3043,7 @@ function MiniTradeLevelsChart({ item }) {
 
       <div className="mt-2 border-t border-[#132536] px-1 pt-2 text-sm text-slate-100">
         Mouvement attendu : {item.expectedMovePct.toFixed(2)}% <span className="px-3 text-slate-400">•</span>
-        Plage attendue : ${item.expectedMoveLow.toFixed(2)} - ${item.expectedMoveHigh.toFixed(2)} <span className="px-3 text-slate-400">•</span>
+        Plage attendue : {formatMoneyOrDash(item.expectedMoveLow)} - {formatMoneyOrDash(item.expectedMoveHigh)} <span className="px-3 text-slate-400">•</span>
         {Number.isFinite(Number(item.targetPremium)) && Number(item.targetPremium) > 0 ? (
           <>Prime cible ${Number(item.targetPremium).toFixed(2)} <span className="px-3 text-slate-400">•</span></>
         ) : null}
@@ -3308,8 +3342,8 @@ function StrikeOpportunities({ item }) {
           <p className="text-sm font-semibold text-slate-100">Opportunités sous la borne basse attendue</p>
           <p className="mt-1 text-sm text-slate-400">
             Spot actuel <span className="font-medium text-slate-100">${item.price.toFixed(2)}</span> · borne basse attendue{" "}
-            <span className="font-medium text-rose-400">${item.expectedMoveLow.toFixed(2)}</span> · borne haute attendue{" "}
-            <span className="font-medium text-emerald-400">${item.expectedMoveHigh.toFixed(2)}</span>
+            <span className="font-medium text-rose-400">{formatMoneyOrDash(item.expectedMoveLow)}</span> · borne haute attendue{" "}
+            <span className="font-medium text-emerald-400">{formatMoneyOrDash(item.expectedMoveHigh)}</span>
           </p>
           <p className="mt-2 text-sm text-slate-400">
             Prime minimale cible safe :{" "}
@@ -3515,6 +3549,18 @@ function SupportStatusLine({ item }) {
       Strike vs support: {label} ({Math.abs(item.strikeVsSupportPct).toFixed(1)}% {item.strikeVsSupportPct < 0 ? "sous" : "au-dessus du"} support)
     </div>
   );
+}
+
+/**
+ * Lot B : validation financière d'une session archivée (distincte de la complétude du funnel).
+ * Une archive sans intégrité attestée n'est jamais présentée comme validée.
+ */
+function formatArchiveFinancialValidation(row) {
+  const integrity = row?.metadata?.integrity;
+  if (!integrity || typeof integrity !== "object" || !integrity.status) return "non attestée";
+  if (integrity.status === SCAN_DATA_STATUS.VALIDATED && integrity.executable === true) return "validée";
+  if (integrity.status === SCAN_DATA_STATUS.VALIDATED) return "complète, non exécutable";
+  return `${formatScanDataStatusLabel(integrity.status)}${integrity.statusReason ? ` (${integrity.statusReason})` : ""}`;
 }
 
 function formatMoneyOrDash(value) {
@@ -4236,20 +4282,6 @@ function buildCandidateLookupKeys(candidate) {
     candidate?.raw?.symbol,
   ];
   return [...new Set(rawKeys.map((v) => String(v || "").trim().toUpperCase()).filter(Boolean))];
-}
-
-function technicalCompletenessScore(candidate) {
-  if (!candidate || typeof candidate !== "object") return 0;
-  let score = 0;
-  if (candidate.rsi != null && candidate.rsi !== "—") score += 1;
-  if (candidate.trend != null && candidate.trend !== "—" && candidate.trend !== "unknown") score += 1;
-  if (candidate.momentum != null && candidate.momentum !== "—" && candidate.momentum !== "unknown") score += 1;
-  if (candidate.support != null) score += 1;
-  if (candidate.resistance != null) score += 1;
-  if (candidate.qualityScore != null) score += 1;
-  if (Array.isArray(candidate.qualityReasons) && candidate.qualityReasons.length > 0) score += 1;
-  if (candidate.earningsWarning || candidate.earningsDate || candidate.nextEarningsDate) score += 1;
-  return score;
 }
 
 function mergeYahooAndIbkrCandidate(yahooCandidate, ibkrCandidate) {
@@ -5358,7 +5390,7 @@ function CandidateCard({ item, displayRank, yahooRankForIbkr, onOpenDetail, ibkr
                 />
                 <FaceplateMetric
                   label="Plage attendue"
-                  value={`$${item.expectedMoveLow.toFixed(2)} - $${item.expectedMoveHigh.toFixed(2)}`}
+                  value={`${formatMoneyOrDash(item.expectedMoveLow)} - ${formatMoneyOrDash(item.expectedMoveHigh)}`}
                   strong
                   tone="bad"
                 />
@@ -5387,7 +5419,7 @@ function CandidateCard({ item, displayRank, yahooRankForIbkr, onOpenDetail, ibkr
 
               <div className="rounded-[8px] border border-[#132536] bg-[#020811]/95 p-2.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.035),0_0_22px_rgba(0,170,255,0.025)]">
                 <div className="grid grid-cols-2 gap-2 text-sm md:grid-cols-3 xl:grid-cols-9">
-                  <FaceplateMetric label="IV" value={typeof item.iv === "number" ? `${item.iv.toFixed(1)}%` : "—"} />
+                  <FaceplateMetric label={item?.ivSource === "yahoo" ? "IV Yahoo" : "IV"} value={typeof item.iv === "number" ? `${item.iv.toFixed(1)}%` : "—"} />
                   <FaceplateMetric
                     label="RSI"
                     value={typeof item.rsi === "number" ? `${item.rsi}` : "—"}
@@ -5631,6 +5663,13 @@ function buildAutoJournalStrikePayload(strikeRow) {
     impliedVolatility: strikeRow.impliedVolatility ?? null,
     popEstimate: strikeRow.popEstimate ?? null,
     popProfitEstimated: strikeRow.popProfitEstimated ?? null,
+    // Lot B : POP associée au contrat (origine, modèle, strike), jamais celle d'un autre strike.
+    popSource: strikeRow.popSource ?? null,
+    popOrigin: strikeRow.popOrigin ?? null,
+    popModel: strikeRow.popModel ?? null,
+    popStrike: strikeRow.popStrike ?? null,
+    popEstimates: strikeRow.popEstimates,
+    validatedQuote: strikeRow.validatedQuote,
     openInterest: strikeRow.openInterest ?? null,
     volume: strikeRow.volume ?? null,
     conId: strikeRow.conId ?? null,
@@ -5712,6 +5751,10 @@ function buildAutoJournalCandidatePayload(candidate) {
     lowerBound: candidate.lowerBound ?? candidate.expectedMoveLow ?? null,
     safeStrike: buildAutoJournalStrikePayload(candidate.safeStrike),
     aggressiveStrike: buildAutoJournalStrikePayload(candidate.aggressiveStrike),
+    // Lot B : admission par jambe, provenance technique et validité IBKR de la ligne capturée.
+    journalAdmission: candidate.journalAdmission ?? null,
+    technicalProvenance: candidate.technicalProvenance ?? null,
+    ibkrValidUntil: candidate.ibkrValidation?.validUntil ?? null,
     finalScore: candidate.finalScore ?? candidate.proFinalScore ?? null,
     proFinalScore: candidate.proFinalScore ?? null,
     qualityScore: candidate.qualityScore ?? null,
@@ -5852,8 +5895,8 @@ function buildAutoJournalCandidatePayload(candidate) {
     if (!compact.optionsSource && !compact.source) compact.optionsSource = "IBKR live";
     const safeSt = compact.safeStrike?.strike;
     const aggSt = compact.aggressiveStrike?.strike;
-    if (safeSt != null) compact.ibkrSafePutRow = findPut(safeSt);
-    if (aggSt != null) compact.ibkrAggressivePutRow = findPut(aggSt);
+    if (safeSt != null && !compact.safeStrike.validatedQuote) compact.ibkrSafePutRow = findPut(safeSt);
+    if (aggSt != null && !compact.aggressiveStrike.validatedQuote) compact.ibkrAggressivePutRow = findPut(aggSt);
   }
 
   return compact;
@@ -6246,6 +6289,47 @@ function getCreamQualityBucket(card) {
   const { finalDisplayMode: mode, finalDisplayGrade: recGrade } = getFinalDisplayRecommendation(card);
   const isWatchable = (mode === "SAFE" || mode === "AGGRESSIVE") && recGrade === "WATCH";
 
+  // Lot B : Top exécutables exige une validation IBKR de la session courante. La ligne reste
+  // consultable (bucket surveillance) avec le motif ; aucune formule de grade n'est modifiée.
+  // Hors séance, une ligne financièrement admissible reste dans le Top, avec un libellé indicatif.
+  const indicativeWarning = card?.actionability?.indicativeWarning || CLOSED_MARKET_INDICATIVE_WARNING;
+  let indicativeTop = false;
+  if (principal.topExecutableEligible && card?.actionability && card.actionability.actionable === false) {
+    indicativeTop = card.actionability.indicative === true &&
+      isContractFinanciallyEligibleNow(
+        card.ibkrValidation,
+        principal.finalDisplayMode,
+        principal.selectedLeg,
+        card.actionability.atMs ?? Date.now()
+      );
+    if (!indicativeTop) {
+      return {
+        bucket: "watchOnly",
+        label: "Non actionnable — validation IBKR requise",
+        reasons: [`non validé IBKR : ${card.actionability.reason ?? "motif inconnu"}`],
+      };
+    }
+  }
+  // Lot B : une ligne validée ne certifie pas toutes ses jambes ; le contrat principal retenu
+  // (SAFE, AGGRESSIVE ou BALANCED) doit lui-même être admissible et encore valide.
+  if (
+    principal.topExecutableEligible &&
+    card?.actionability?.actionable === true &&
+    !isContractAdmissibleNow(
+      card.ibkrValidation,
+      principal.finalDisplayMode,
+      principal.selectedLeg,
+      card.actionability.atMs ?? Date.now()
+    )
+  ) {
+    const contractReasons = card.ibkrValidation?.contracts?.[principal.finalDisplayMode]?.reasons ?? [];
+    return {
+      bucket: "watchOnly",
+      label: "Non actionnable — contrat principal non validé IBKR",
+      reasons: [`contrat ${principal.finalDisplayMode} non admissible : ${contractReasons[0] ?? "contrat_non_admissible"}`],
+    };
+  }
+
   if (principal.topExecutableEligible) {
     const reasons = [];
     const activeSpread = principal.spreadPct;
@@ -6257,7 +6341,13 @@ function getCreamQualityBucket(card) {
     if (principal.finalDisplayMode === "AGGRESSIVE") reasons.push("mode agressif");
     else if (principal.finalDisplayMode === "BALANCED") reasons.push("BALANCED native");
     else if (principal.finalDisplayMode === "SAFE") reasons.push("mode safe");
-    return { bucket: "topExecutable", label: "Top exécutables", reasons };
+    return {
+      bucket: "topExecutable",
+      label: indicativeTop ? "Top indicatif — marché fermé" : "Top exécutables",
+      reasons: indicativeTop ? [indicativeWarning, ...reasons] : reasons,
+      indicative: indicativeTop,
+      indicativeWarning: indicativeTop ? indicativeWarning : null,
+    };
   }
   if (meta.isFavorite) {
     const reasons = [];
@@ -6514,6 +6604,29 @@ function getIbkrActionabilityStatus(item) {
   if (!item || typeof item !== "object") {
     return { label: "À surveiller", tone: "warn", className: "border-amber-800 bg-amber-950/40 text-amber-300" };
   }
+  // Lot B : sans validation IBKR de la session courante, aucun badge « Actionnable ».
+  if (item.actionability && item.actionability.actionable === false) {
+    if (item.actionability.indicative === true) {
+      return {
+        label: "Indicatif — marché fermé",
+        tone: "warn",
+        className: "border-amber-800 bg-amber-950/40 text-amber-200",
+        reason: item.actionability.indicativeWarning || CLOSED_MARKET_INDICATIVE_WARNING,
+      };
+    }
+    return {
+      label: "Non validé IBKR",
+      tone: "warn",
+      className: "border-amber-800 bg-amber-950/40 text-amber-300",
+      reason: item.actionability.reason ?? null,
+    };
+  }
+  if (item.actionability?.actionable) {
+    const selected = selectPrincipalThreeLegFromRow(item);
+    if (!isContractAdmissibleNow(item.ibkrValidation, selected.finalDisplayMode, selected.selectedLeg, item.actionability.atMs)) {
+      return { label: "Non validé IBKR", tone: "warn", className: "border-amber-800 bg-amber-950/40 text-amber-300" };
+    }
+  }
   const { finalDisplayMode: mode, finalDisplayGrade: grade } = getFinalDisplayRecommendation(item);
   if (mode === "REJECT" || mode === "SAFE" || mode === "AGGRESSIVE") {
     if (mode === "REJECT") {
@@ -6764,11 +6877,9 @@ function buildIbkrYahooIbkrForensicExportRows(opts) {
 
   const rankLookup = toIbkrRankLookupMap(opts?.yahooRankForIbkrBySymbol);
 
-  const testedOrder = [
-    ...(Array.isArray(result.testedSymbols)
-      ? result.testedSymbols
-      : []),
-  ]
+  const testedOrder = (result.integrity?.bySymbol
+    ? Object.keys(result.integrity.bySymbol)
+    : Array.isArray(result.testedSymbols) ? result.testedSymbols : [])
     .map((t) => String(t || "").trim().toUpperCase())
     .filter(Boolean);
   const testedSet = new Set(testedOrder);
@@ -6805,13 +6916,10 @@ function buildIbkrYahooIbkrForensicExportRows(opts) {
 
   for (const sym of poolOrder) {
     const tested = testedSet.has(sym);
-    let disposition = "nonTested";
-    if (tested) {
-      if (retainedSet.has(sym)) disposition = "retained";
-      else if (rejFirstBySym.has(sym)) disposition = "rejected";
-      else disposition = "unknown";
-    }
     const rej = rejFirstBySym.get(sym);
+    const verdict = readFunnelIbkrVerdict(result, sym);
+    const disposition = !tested ? "nonTested" : verdict?.status ??
+      (retainedSet.has(sym) ? "retained" : rej?.status ?? "unknown");
     const retainedRow = (Array.isArray(result.shortlist) ? result.shortlist : []).find(
       (x) => String(x?.symbol || "").trim().toUpperCase() === sym
     );
@@ -6827,8 +6935,7 @@ function buildIbkrYahooIbkrForensicExportRows(opts) {
       durationMs = retainedRow.durationMs ?? null;
     }
 
-    const forensicObs =
-      disposition === "rejected" ? pickIbkrRejectedObservabilityForForensicExport(rej) : {};
+    const forensicObs = rej ? pickIbkrRejectedObservabilityForForensicExport(rej) : {};
 
     const yahooRow = yahooBySym.get(sym) ?? null;
     const ibkrSide = rej || retainedRow || null;
@@ -6895,8 +7002,8 @@ function buildIbkrYahooIbkrForensicExportRows(opts) {
           ? ""
           : disposition === "retained"
           ? "OK"
-          : String(rej?.reason ?? rej?.status ?? "").trim(),
-      rawError: disposition === "rejected" ? (rej?.error ?? null) : null,
+          : String(verdict?.reason ?? rej?.reason ?? rej?.status ?? "").trim(),
+      rawError: rej?.error ?? null,
       durationMs,
       ...forensicObs,
       yahooIbkrComparison,
@@ -7145,6 +7252,10 @@ function aggregateIbkrRejectedReasons(rejected, limit = 10) {
 
 /** Message UI quand kept = 0 : distinguer rejets métier vs TWS vide. */
 function buildIbkrZeroKeptUserMessage(payload) {
+  const verdicts = payload?.integrity?.verdicts;
+  if (verdicts) {
+    return `IBKR : 0 retenu sur ${verdicts.counters.attempted} tentatives · ${formatIbkrVerdictCounts(verdicts)}`;
+  }
   const rejected = Array.isArray(payload?.rejected) ? payload.rejected : [];
   const errors = Array.isArray(payload?.errors) ? payload.errors : [];
   if (rejected.length > 0) {
@@ -7431,7 +7542,8 @@ function ScanDiagBlock({ ibkrResult, yahooScanTiming }) {
   const ibkrTimeoutCount = st?.timeoutCount ?? null;
   const yahooSec = yahooScanTiming?.yahooSeconds ?? null;
   const keptCount = st?.keptCount ?? ibkrResult?.kept ?? null;
-  const rejectedCount = st?.rejectedCount ?? (Array.isArray(ibkrResult?.rejected) ? ibkrResult.rejected.length : null);
+  const rejectedCount = ibkrResult?.integrity?.verdicts?.counts?.confirmedFinancialRejected ??
+    (Array.isArray(ibkrResult?.rejected) ? ibkrResult.rejected.filter((row) => row?.status === "rejected").length : null);
 
   const hasAny = ibkrResult?.ok === true || yahooSec != null;
   if (!hasAny) return null;
@@ -7506,6 +7618,7 @@ function IbkrDirectScanPanel({
     result?.devScanEnabled === true && Array.isArray(result?.shortlistDev) ? result.shortlistDev : [];
   const rejected = Array.isArray(result?.rejected) ? result.rejected : [];
   const errors = Array.isArray(result?.errors) ? result.errors : [];
+  const verdictSummary = result?.integrity?.verdicts;
   const rejectedReasonSummary = aggregateIbkrRejectedReasons(rejected, 10);
   const warnings = Array.isArray(result?.warnings) ? result.warnings : [];
   const hasBatchTimeout = warnings.includes("ibkr_shadow_batch_timeout");
@@ -7745,8 +7858,7 @@ function IbkrDirectScanPanel({
               rejected.length > 0 && (
                 <div className="rounded-2xl border border-amber-800 bg-amber-950/40 p-4 text-sm text-amber-950">
                   <p className="font-semibold">
-                    0 retenu IBKR — rejets connus par symbole (pas une réponse « vide » type TWS si cette liste est
-                    remplie).
+                    0 retenu IBKR — motifs connus par symbole.
                   </p>
                   <ul className="mt-2 max-h-56 list-disc space-y-1 overflow-y-auto pl-5 text-sm">
                     {rejected.slice(0, 30).map((r, i) => (
@@ -7766,7 +7878,7 @@ function IbkrDirectScanPanel({
               )}
 
             <div className="grid gap-3 md:grid-cols-4">
-              <Metric label="Scannés" value={String(result.scanned ?? "—")} strong />
+              <Metric label="Tentatives" value={String(verdictSummary?.counters?.attempted ?? result.scanned ?? "—")} strong />
               <Metric label="Retenus" value={String(result.kept ?? "—")} tone="good" />
               <Metric label="Retournés" value={String(result.returned ?? "—")} />
               <Metric
@@ -7778,8 +7890,8 @@ function IbkrDirectScanPanel({
                 value={result.ibkrDurationMs == null ? "non retourné" : `${result.ibkrDurationMs} ms`}
                 tone={result.ibkrDurationMs == null ? "warn" : "default"}
               />
-              <Metric label="Erreurs" value={String(errors.length)} tone={errors.length ? "warn" : "good"} />
-              <Metric label="Rejetés" value={String(rejected.length)} tone={rejected.length ? "warn" : "good"} />
+              <Metric label="Erreurs techniques" value={String(verdictSummary?.counts?.error ?? errors.length)} />
+              <Metric label="Rejets financiers" value={String(verdictSummary?.counts?.confirmedFinancialRejected ?? rejected.filter((row) => row?.status === "rejected").length)} />
               <Metric label="Read only" value={String(result.readOnly ?? "—")} tone="good" />
               <Metric label="Timeout max" value={result.batchTimeoutMs == null ? "—" : `${result.batchTimeoutMs} ms`} />
               {result.devScanEnabled && (
@@ -7795,18 +7907,27 @@ function IbkrDirectScanPanel({
               <p className="font-semibold text-slate-100">Traçabilité Yahoo → IBKR (panneau)</p>
               <div className="mt-3 grid gap-3 md:grid-cols-4">
                 <Metric label="Yahoo Returned" value={String(ibkrPanelYahooReturned)} />
-                <Metric label="IBKR Sent / Tested" value={String(ibkrPanelTestedCount)} />
+                <Metric label="Tentatives IBKR" value={String(ibkrPanelTestedCount)} />
                 <Metric label="IBKR Retained" value={String(ibkrPanelTotalRetained)} tone="good" />
-                <Metric label="IBKR Rejected" value={String(rejected.length)} tone={rejected.length ? "warn" : "default"} />
+                <Metric label="Rejets financiers IBKR" value={String(verdictSummary?.counts?.confirmedFinancialRejected ?? rejected.filter((row) => row?.status === "rejected").length)} />
                 <Metric label="IBKR Non Tested" value={String(ibkrPanelNonTested)} />
                 <Metric label="Fusion IBKR (batches)" value={String(result.progressiveIbkrBatchCount ?? 1)} />
               </div>
               <p className="mt-2 text-xs leading-5 text-slate-400">
-                <span className="font-semibold text-slate-200">Top IBKR rejection reasons:</span>{" "}
+                <span className="font-semibold text-slate-200">Motifs IBKR les plus fréquents</span>{" "}
                 {rejectionReasonAggPanelLines.length
                   ? rejectionReasonAggPanelLines.join(" · ")
                   : "(aucune raison agrégée disponible pour ce résultat)"}
               </p>
+              {result?.integrity?.verdicts ? (
+                <p className="mt-2 text-xs leading-5 text-slate-400" data-testid="ibkr-verdict-partition">
+                  <span className="font-semibold text-slate-200">
+                    Verdicts IBKR (session {result.integrity.scanSessionId ?? "—"} · {result.integrity.sessionKind ?? "—"}) :
+                  </span>{" "}
+                  {formatIbkrVerdictCounts(result.integrity.verdicts)}
+                  {result.integrity.verdicts.partitionValid === false ? " · partition incohérente" : ""}
+                </p>
+              ) : null}
               <div className="mt-3 flex flex-wrap gap-2">
                 <Button
                   type="button"
@@ -7829,7 +7950,7 @@ function IbkrDirectScanPanel({
               </div>
               <p className="mt-2 text-[11px] leading-5 text-slate-500">
                 CSV/JSON : une ligne par ticker du bassin Yahoo (quand disponible). Colonnes : ticker, yahooRank, tested,
-                disposition (retained | rejected | nonTested | unknown), reason, rawError, durationMs.
+                disposition, reason, rawError, durationMs.
               </p>
             </div>
 
@@ -7966,7 +8087,7 @@ function IbkrDirectScanPanel({
 
             {rejected.length > 0 && (
               <div className="rounded-2xl border border-amber-800 bg-amber-950/40 p-4 text-sm text-amber-300">
-                <p className="mb-2 font-semibold">Principaux rejetés IBKR</p>
+                <p className="mb-2 font-semibold">Motifs des lignes non retenues par IBKR</p>
                 <div className="space-y-1">
                   {rejected.slice(0, 10).map((row) => {
                     const isMissingQuote = row.reason === "no_bid_ask";
@@ -8076,8 +8197,13 @@ function CremeDeLaCremePanel({ items, ibkrBatchByTicker, yahooRankForIbkrBySymbo
         <Layers3 className="h-4 w-4 text-amber-400 shrink-0" />
         <span className="text-sm font-bold text-[#f4f7fb]">Classement crème de la crème</span>
         <span className="ml-1 rounded-full bg-emerald-900/50 px-2 py-0.5 text-xs font-medium text-emerald-200">
-          {visibleCount} admissibles
+          {visibleCount} lignes visibles
         </span>
+        {classified.topExecutable.some((entry) => entry.info?.indicative) ? (
+          <span data-testid="top-indicative-warning" className="rounded-full bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-200">
+            {classified.topExecutable.find((entry) => entry.info?.indicative)?.info?.indicativeWarning || CLOSED_MARKET_INDICATIVE_WARNING}
+          </span>
+        ) : null}
       </div>
 
       {/* Onglets / buckets compacts */}
@@ -8099,7 +8225,7 @@ function CremeDeLaCremePanel({ items, ibkrBatchByTicker, yahooRankForIbkrBySymbo
               )}
             >
               <span>{CREAM_BUCKET_ICON[bucket]}</span>
-              <span>{bCfg.label}</span>
+              <span>{bGroup.some((entry) => entry.info?.indicative) ? "Top indicatif — marché fermé" : bCfg.label}</span>
               <span
                 className={cn(
                   "rounded-full px-1.5 py-0.5 text-[11px] font-medium",
@@ -8171,7 +8297,7 @@ function CremeDeLaCremePanel({ items, ibkrBatchByTicker, yahooRankForIbkrBySymbo
                 <th className="px-2 py-2.5 text-right font-semibold">Prix actuel</th>
                 <th className="px-2 py-2.5 text-right font-semibold">Strike</th>
                 <th className="px-2 py-2.5 text-right font-semibold">Prime bid</th>
-                <th className="px-2 py-2.5 text-right font-semibold">Rend. (sem.)</th>
+                <th className="px-2 py-2.5 text-right font-semibold">Rend. à échéance</th>
                 <th className="px-2 py-2.5 text-right font-semibold">POP</th>
                 <th className="px-2 py-2.5 text-right font-semibold">Spread</th>
                 <th className="px-2 py-2.5 text-right font-semibold">Dist. (spot)</th>
@@ -8257,13 +8383,10 @@ function CremeTableRow({
   const priceNum = Number(item?.price);
   const strikeNum = Number(displayLeg?.strike);
   const bidNum = Number(displayLeg?.bid);
-  const yieldNum =
-    Number.isFinite(Number(displayLeg?.weeklyYield)) && Number(displayLeg.weeklyYield) > 0
-      ? Number(displayLeg.weeklyYield)
-      : Number.isFinite(Number(item.weeklyReturn)) ? Number(item.weeklyReturn) : NaN;
+  const yieldNum = modePresentation.periodYieldPct ?? NaN;
   const popRaw = Number(displayLeg?.popProfitEstimated ?? displayLeg?.popEstimate);
-  const spreadNum = Number(displayLeg?.liquidity?.spreadPct);
-  const distNum = Number(displayLeg?.distancePct ?? item.strikeDistance);
+  const spreadNum = modePresentation.spreadPct ?? NaN;
+  const distNum = modePresentation.distancePct ?? NaN;
   const moveNum = Number(item.expectedMovePct);
   const lowNum = Number(item.expectedMoveLow);
   const highNum = Number(item.expectedMoveHigh);
@@ -8596,13 +8719,6 @@ function buildDetailYahooChainReferenceNote(liveData, leg) {
   };
 }
 
-function getDetailActiveSpreadPct(item, mode) {
-  const primary = mode === "AGGRESSIVE" ? getAggressiveSpreadPct(item) : getSafeSpreadPct(item);
-  if (Number.isFinite(primary)) return primary;
-  const fallback = mode === "AGGRESSIVE" ? getSafeSpreadPct(item) : getAggressiveSpreadPct(item);
-  return Number.isFinite(fallback) ? fallback : null;
-}
-
 function isSafeEqualsAggressive(item) {
   const s = Number(item?.safeStrike?.strike);
   const a = Number(item?.aggressiveStrike?.strike);
@@ -8613,7 +8729,10 @@ function getDetailShortVerdict(item, mode, grade, bucketInfo) {
   if (mode === "REJECT") return "À éviter pour l'instant.";
   const bucket = bucketInfo?.bucket;
   if (bucket === "topExecutable") {
-    return mode === "AGGRESSIVE" ? "Exécutable en mode agressif." : "Exécutable en mode safe.";
+    if (bucketInfo?.indicative) {
+      return `${bucketInfo.indicativeWarning || CLOSED_MARKET_INDICATIVE_WARNING}. Non validé en temps réel.`;
+    }
+    return `Exécutable en mode ${mode === "AGGRESSIVE" ? "agressif" : mode === "BALANCED" ? "BALANCED" : "safe"}.`;
   }
   if (grade === "WATCH") return "À surveiller — pas prêt à exécuter.";
   if (bucket === "favoriteWatch") return "Favori à surveiller.";
@@ -8713,8 +8832,7 @@ function buildCreamRankExplanation(item) {
   return { tier, positives, penalties, limits };
 }
 
-function DetailModal({ item, seasonalityEntry = null, onClose }) {
-  const { finalDisplayMode, finalDisplayGrade } = getFinalDisplayRecommendation(item);
+function DetailModal({ item, seasonalityEntry = null, scanSession, validityClockMs, onClose }) {
   const [loading, setLoading] = useState(false);
   const [liveData, setLiveData] = useState(null);
   const [error, setError] = useState("");
@@ -8798,6 +8916,18 @@ function DetailModal({ item, seasonalityEntry = null, onClose }) {
   }, [item]);
 
   if (!item) return null;
+
+  const presentation = resolveDashboardModePresentation(item);
+  const { bucketMode: finalDisplayMode, grade: finalDisplayGrade } = presentation;
+  const actionable = isRowActionableForSession(item, resolveActionableSessionId(scanSession), validityClockMs);
+  const decisionItem = {
+    ...item,
+    actionability: {
+      actionable,
+      reason: actionable ? null : resolveRowActionabilityReason(item, scanSession, validityClockMs),
+      atMs: validityClockMs,
+    },
+  };
 
   const relevantEarningsDate = pickRelevantEarningsDate({
     earningsDate: item.earningsDate ?? item.raw?.earningsDate ?? null,
@@ -8903,24 +9033,19 @@ function DetailModal({ item, seasonalityEntry = null, onClose }) {
   // ── Synthèse décision (reprise des infos utiles de la fiche inline) ──
   // Aucune donnée inventée : tout est dérivé de `item` via les mêmes helpers que la carte inline.
   const detailCreamScore = getCreamQualityScore(item);
-  const detailCreamBucket = getCreamQualityBucket(item);
+  const detailCreamBucket = getCreamQualityBucket(decisionItem);
   const detailCreamCfg = CREAM_BUCKET_CONFIG[detailCreamBucket?.bucket] ?? CREAM_BUCKET_CONFIG.watchOnly;
   const detailTickerMeta = getTickerDisplayMeta(item.ticker);
   const detailTierStyle = QUALITY_TIER_STYLE[detailTickerMeta.qualityTier] ?? QUALITY_TIER_STYLE["Inconnu à valider"];
   const detailYahooRank = Number.isFinite(Number(item.rank)) ? Number(item.rank) : null;
-  const detailDisplayLeg = finalDisplayMode === "AGGRESSIVE" ? item.aggressiveStrike : item.safeStrike;
-  const detailDisplayYield =
-    detailDisplayLeg?.weeklyYield != null && Number(detailDisplayLeg.weeklyYield) > 0
-      ? Number(detailDisplayLeg.weeklyYield)
-      : item.weeklyReturn != null && Number(item.weeklyReturn) > 0
-      ? Number(item.weeklyReturn)
-      : null;
-  const detailDisplayDistance = detailDisplayLeg?.distancePct ?? item.strikeDistance;
+  const detailDisplayLeg = presentation.displayLeg;
+  const detailDisplayYield = presentation.periodYieldPct;
+  const detailDisplayDistance = presentation.distancePct;
   const detailCapitalPerContract =
     Number.isFinite(Number(detailDisplayLeg?.strike)) && Number(detailDisplayLeg.strike) > 0
       ? Number(detailDisplayLeg.strike) * 100
       : Number(item.capitalPerContract);
-  const detailIbkrActionability = getIbkrActionabilityStatus(item);
+  const detailIbkrActionability = getIbkrActionabilityStatus(decisionItem);
   const detailModeLine =
     finalDisplayMode === "REJECT"
       ? { tone: "text-rose-400", text: "REJECT" }
@@ -8928,13 +9053,13 @@ function DetailModal({ item, seasonalityEntry = null, onClose }) {
       ? { tone: "text-amber-300", text: `${finalDisplayMode} [WATCH]` }
       : finalDisplayMode === "AGGRESSIVE"
       ? { tone: "text-emerald-300", text: `AGRESSIF${finalDisplayGrade ? ` [${finalDisplayGrade}]` : ""}` }
-      : { tone: "text-emerald-400", text: `SAFE${finalDisplayGrade ? ` [${finalDisplayGrade}]` : ""}` };
+      : { tone: "text-emerald-400", text: `${finalDisplayMode}${finalDisplayGrade ? ` [${finalDisplayGrade}]` : ""}` };
 
   // ── Résumé décision (lecture seule, aucune donnée inventée) ──
   const detailRealExpiration = liveData?.firstExpiration || item.targetExpiration || item.expiration || "—";
   const detailStrikeRetenu = Number(detailDisplayLeg?.strike);
   const detailPremiumRetenu = Number(detailDisplayLeg?.premiumUsed ?? detailDisplayLeg?.mid);
-  const detailActiveSpread = getDetailActiveSpreadPct(item, finalDisplayMode);
+  const detailActiveSpread = presentation.spreadPct;
   const detailShortVerdict = getDetailShortVerdict(item, finalDisplayMode, finalDisplayGrade, detailCreamBucket);
   const detailMainRisk = getDetailMainRisk(item, {
     spreadPct: detailActiveSpread,
@@ -9084,6 +9209,15 @@ function DetailModal({ item, seasonalityEntry = null, onClose }) {
                   {detailIbkrActionability.label}
                 </Badge>
               )}
+              {/* Lot B : contexte technique repris d'une autre session (panneau manuel) — origine et date. */}
+              {item?.technicalProvenance?.reused === true && (
+                <span
+                  data-testid="technical-provenance-badge"
+                  className="inline-flex items-center rounded-[4px] border border-amber-800 bg-amber-950/40 px-2 py-0.5 text-xs font-medium text-amber-300"
+                >
+                  Technique : {techniqueBadgeLabel(item)}
+                </span>
+              )}
             </div>
 
             <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
@@ -9151,7 +9285,7 @@ function DetailModal({ item, seasonalityEntry = null, onClose }) {
               />
               <Metric
                 label="Plage attendue"
-                value={`$${Number(liveLow || 0).toFixed(2)} – $${Number(liveHigh || 0).toFixed(2)}`}
+                value={`${formatMoneyOrDash(liveLow)} – ${formatMoneyOrDash(liveHigh)}`}
                 tone="bad"
               />
               <Metric
@@ -9166,7 +9300,7 @@ function DetailModal({ item, seasonalityEntry = null, onClose }) {
             <p className="text-sm font-semibold text-slate-100">Données critiques</p>
             <div className="mt-3 grid grid-cols-2 gap-3 md:grid-cols-4">
               <Metric
-                label="IV"
+                label={item?.ivSource === "yahoo" ? "IV (Yahoo)" : "IV"}
                 value={detailCriticalIv}
                 strong={detailCriticalIv !== "—"}
               />
@@ -11040,6 +11174,8 @@ function PortfolioCombos({
   maxPositions = 10,
   onTickerClick = null,
   ibkrRejectedSymbols = new Set(),
+  indicative = false,
+  indicativeWarning = CLOSED_MARKET_INDICATIVE_WARNING,
 }) {
   const [snapshotStatus, setSnapshotStatus] = useState(null);
   const [snapshotMsg, setSnapshotMsg] = useState("");
@@ -11161,6 +11297,11 @@ function PortfolioCombos({
     <Card className="rounded-[28px] border-[rgba(110,150,190,0.20)] bg-[#0b1a2b] shadow-[0_18px_60px_rgba(0,0,0,0.40)]">
       <CardHeader>
         {snapshotHeader}
+        {indicative ? (
+          <p data-testid="combos-indicative-warning" className="mt-1.5 text-xs font-medium text-amber-300">
+            {indicativeWarning}
+          </p>
+        ) : null}
         {snapshotStatus === "ok" && (
           <p className="mt-1.5 text-xs text-emerald-400">Snapshot sauvegardé dans SQLite. {snapshotMsg}</p>
         )}
@@ -11792,9 +11933,15 @@ function formatIbkrFunnelStatus(status) {
     case "rejected":
       return "rejeté";
     case "error":
-      return "erreur";
+      return "erreur technique";
+    case "timeout":
+      return "délai dépassé";
+    case "noVerdict":
+      return "sans verdict";
+    case "integrityConflict":
+      return "conflit";
     case "nonTested":
-      return "non testé";
+      return "non envoyé";
     default:
       return status ?? "—";
   }
@@ -11831,7 +11978,7 @@ function YahooIbkrFunnelPanel({ rows, summary, topN, ibkrSentCount, onExportCsv 
           {`Top 250: ${summary.inTop250} · Shortlist utilisée: ${summary.inShortlist}`}
           {shortlistRequested != null ? ` · Shortlist demandée (topN): ${shortlistRequested}` : ""}
           {` · Envoyés IBKR: ${sentReal} · Non envoyés: ${notSentFromShortlist}`}
-          {` · Retenus: ${summary.retained} · Rejetés: ${summary.rejected} · Erreurs: ${summary.error} · Non testés: ${summary.nonTested}`}
+          {` · Retenus ${summary.retained} · Rejets financiers ${summary.rejected} · Erreurs techniques ${summary.error} · Délais dépassés ${summary.timeout} · Sans verdict ${summary.noVerdict} · Conflits ${summary.integrityConflict}`}
         </p>
       )}
       <div className="mt-2 max-h-64 overflow-auto">
@@ -12708,7 +12855,9 @@ function ScanFunnelArchivePanel({ apiBase }) {
                       <th className="px-2 py-1.5 font-medium">IBKR rej.</th>
                       <th className="px-2 py-1.5 font-medium">UI</th>
                       <th className="px-2 py-1.5 font-medium">Events</th>
-                      <th className="px-2 py-1.5 font-medium">Complet</th>
+                      <th className="px-2 py-1.5 font-medium">Funnel complet</th>
+                      <th className="px-2 py-1.5 font-medium">Validation financière</th>
+                      <th className="px-2 py-1.5 font-medium">IBKR admiss.</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -12741,6 +12890,16 @@ function ScanFunnelArchivePanel({ apiBase }) {
                           <td className="px-2 py-1.5">{funnelArchiveCount(row.event_count)}</td>
                           <td className="px-2 py-1.5">
                             {complete === true ? "oui" : complete === false ? "non" : "—"}
+                          </td>
+                          <td className="px-2 py-1.5" data-testid="archive-financial-validation">
+                            {formatArchiveFinancialValidation(row)}
+                          </td>
+                          <td className="px-2 py-1.5">
+                            {funnelArchiveCount(
+                              row?.metadata?.integrity?.financiallyAdmissibleCount ??
+                                row?.metadata?.integrity?.validatedDisplayedCount ??
+                                null
+                            )}
                           </td>
                         </tr>
                       );
@@ -13897,6 +14056,16 @@ export default function Dashboard() {
   const [backendShortlistDevScan, setBackendShortlistDevScan] = useState(false);
   /** True seulement si la shortlist affichée vient du LAST_GOOD_SCAN_KEY après échec réseau/API. */
   const [closedMarketCacheFallback, setClosedMarketCacheFallback] = useState(false);
+  /**
+   * Lot B — session dont les résultats sont affichés : { id, kind, startedAt, params (figés),
+   * status (SCAN_DATA_STATUS), statusReason, actionable, yahooError, ibkrError, historical,
+   * verdicts, validatedCount, displayedCount }. État interne, pas un mode utilisateur.
+   */
+  const [scanSession, setScanSession] = useState(null);
+  /** Seule session autorisée à écrire des résultats ; null après invalidation. */
+  const activeScanSessionRef = useRef(null);
+  /** Session manuelle IBKR en vol (indépendante, adoptée seulement à son succès). */
+  const manualIbkrSessionRef = useRef(null);
   const [ibkrShadowSymbol, setIbkrShadowSymbol] = useState("NVDA");
   const [ibkrShadowExpiration, setIbkrShadowExpiration] = useState("20260501");
   const [ibkrShadowClientId, setIbkrShadowClientId] = useState("240");
@@ -13907,6 +14076,8 @@ export default function Dashboard() {
   const [ibkrBatchLoading, setIbkrBatchLoading] = useState(false);
   const [ibkrBatchError, setIbkrBatchError] = useState("");
   const [ibkrBatchResult, setIbkrBatchResult] = useState(null);
+  /** Lot B : jeton de la requête Shadow Batch courante (une réponse tardive est ignorée). */
+  const ibkrBatchRequestSeqRef = useRef(0);
   const [ibkrDirectClientIdStart, setIbkrDirectClientIdStart] = useState("500");
   const [ibkrDirectMaxTickers, setIbkrDirectMaxTickers] = useState(10);
   const [ibkrDirectTopN, setIbkrDirectTopN] = useState(10);
@@ -13958,7 +14129,12 @@ export default function Dashboard() {
   }, []);
   // ───────────────────────────────────────────────────────────────────────────
 
-  const technicalCandidatesRef = useRef(new Map());
+  /**
+   * Lot B — contexte technique Yahoo d'UNE session : { sessionId, expiration, bySymbol }.
+   * La fusion IBKR n'utilise que les lignes Yahoo de la session concernée (jamais une entrée
+   * plus ancienne « plus complète », jamais une ligne déjà fusionnée IBKR).
+   */
+  const technicalCandidatesRef = useRef({ sessionId: null, expiration: null, bySymbol: new Map() });
   /** Snapshot dernier rendu pour [DISPLAY_RESULT] (refs = pas de stale closure). */
   const displaySnapshotRef = useRef({});
 
@@ -13984,7 +14160,24 @@ export default function Dashboard() {
     setYahooChallengerCount(0);
     setBackendShortlistDevScan(false);
     setClosedMarketCacheFallback(false);
-    technicalCandidatesRef.current.clear();
+    technicalCandidatesRef.current = { sessionId: null, expiration: null, bySymbol: new Map() };
+    // Lot B : un résultat Shadow Batch d'une autre échéance n'est jamais affiché pour la nouvelle.
+    ibkrBatchRequestSeqRef.current += 1;
+    setIbkrBatchResult(null);
+    setIbkrBatchLoading(false);
+    // Lot B : un changement d'échéance invalide la session en cours ou affichée ; ses
+    // réponses tardives (Yahoo, IBKR, manuelle) ne peuvent plus devenir actionnables.
+    manualIbkrSessionRef.current = null;
+    const invalidated = activeScanSessionRef.current;
+    activeScanSessionRef.current = null;
+    if (invalidated) {
+      console.warn("[SCAN_SESSION_INVALIDATED]", { scanSessionId: invalidated.id, reason: "expiration_changed" });
+    }
+    setScanSession((prev) =>
+      prev
+        ? { ...prev, status: SCAN_DATA_STATUS.INVALIDATED, actionable: false, statusReason: "expiration_changed" }
+        : prev
+    );
   }, [selectedExpiration]);
 
   const hasValidClosedMarketCache = useMemo(
@@ -14026,8 +14219,14 @@ export default function Dashboard() {
     const enriched = activeCandidates.map((item, index) => {
       const symbol = String(item?.ticker || "").trim().toUpperCase();
       const ibkrCandidate = ibkrDirectByTicker.get(symbol);
+      // Lot B : la fusion d'affichage garde la provenance IBKR des champs de premier niveau
+      // (borne absente => null, jamais la valeur Yahoo) et la référence Yahoo étiquetée.
       return ibkrCandidate
-        ? mergeIbkrIntoDashboardCandidate(item, ibkrCandidate, index, selectedExpiration)
+        ? applyIbkrProvenanceOverlay(
+            mergeIbkrIntoDashboardCandidate(item, ibkrCandidate, index, selectedExpiration),
+            ibkrCandidate,
+            null
+          )
         : item;
     });
 
@@ -14053,6 +14252,50 @@ export default function Dashboard() {
     [enrichedCandidates, selectedExpiration]
   );
 
+  // Lot B : barrière commune. Seules les lignes validées IBKR de la session actionnable
+  // courante alimentent le moteur de combinaisons ; les autres restent consultables.
+  // Lot B : horloge de validité — nouveau rendu à la prochaine expiration d'une validation
+  // mémorisée (fin de séance régulière NY ou expiration), sans nouveau scan.
+  const [validityClockMs, setValidityClockMs] = useState(() => Date.now());
+  useEffect(() => {
+    const now = Date.now();
+    const expiry = nextValidationExpiryMs(comboCandidateRows, now);
+    const boundary = nextNyMarketBoundaryMs(now);
+    const upcoming = [expiry, boundary].filter((value) => value != null && value > now);
+    if (!upcoming.length) return undefined;
+    const next = Math.min(...upcoming);
+    const timer = setTimeout(
+      () => setValidityClockMs(Date.now()),
+      Math.min(Math.max(0, next - now) + 25, 2147483647)
+    );
+    return () => clearTimeout(timer);
+  }, [comboCandidateRows, validityClockMs]);
+  const actionableSessionId = useMemo(() => resolveActionableSessionId(scanSession), [scanSession]);
+  const closedMarketIndicative = resolveNyRegularSession(validityClockMs) == null;
+  // Consommateur Combos : lignes actionnables projetées sur leurs seuls contrats admissibles
+  // (SAFE, AGGRESSIVE, chaîne BALANCED) encore valides. Hors séance, le même moteur reçoit
+  // les lignes financièrement admissibles, sans les présenter comme validées en temps réel.
+  const actionableComboCandidateRows = useMemo(
+    () =>
+      comboCandidateRows
+        .filter((row) => isRowActionableForSession(row, actionableSessionId, validityClockMs))
+        .map((row) => projectExecutableRow(row, validityClockMs)),
+    [comboCandidateRows, actionableSessionId, validityClockMs]
+  );
+  const indicativeComboCandidateRows = useMemo(
+    () => {
+      if (!closedMarketIndicative) return [];
+      return comboCandidateRows
+        .filter((row) => isRowIndicativeForClosedMarket(row, scanSession, validityClockMs))
+        .map((row) => projectExecutableRow(row, validityClockMs, {
+          indicative: true,
+          warning: closedMarketIndicativeWarning(scanSession),
+        }));
+    },
+    [comboCandidateRows, scanSession, validityClockMs, closedMarketIndicative]
+  );
+  const comboEngineRows = closedMarketIndicative ? indicativeComboCandidateRows : actionableComboCandidateRows;
+
   const ibkrRejectedSymbols = useMemo(() => {
     const rows = Array.isArray(ibkrDirectResult?.rejected) ? ibkrDirectResult.rejected : [];
     return new Set(
@@ -14067,14 +14310,14 @@ export default function Dashboard() {
   const combos = useMemo(() => {
     const optimizerV2 = readCapitalOptimizerV2FlagsFromLocalStorage();
     return buildPortfolioCombos(
-      comboCandidateRows,
+      comboEngineRows,
       Number(capital),
       Number(maxCapitalPct),
       Number(maxPositions),
       ibkrRejectedSymbols,
       { optimizerV2 },
     );
-  }, [comboCandidateRows, capital, maxCapitalPct, maxPositions, ibkrRejectedSymbols]);
+  }, [comboEngineRows, capital, maxCapitalPct, maxPositions, ibkrRejectedSymbols]);
 
   const portfolioSelectionByTicker = useMemo(
     () => resolvePortfolioSelectionByTicker(combos),
@@ -14089,17 +14332,27 @@ export default function Dashboard() {
           usableCapital: Number(capital),
           portfolioSelection: portfolioSelectionByTicker,
         });
+        const actionable = isRowActionableForSession(item, actionableSessionId, validityClockMs);
+        const indicative = isRowIndicativeForClosedMarket(item, scanSession, validityClockMs);
         return enrichCandidateRowForDisplay(
           {
             ...item,
             balancedCardViewModel,
             capitalComboBucketMode: balancedCardViewModel.available ? "BALANCED" : item.capitalComboBucketMode ?? null,
             balancedLegSource: balancedCardViewModel.source ?? item.balancedLegSource ?? null,
+            actionability: {
+              actionable,
+              indicative,
+              indicativeWarning: indicative ? closedMarketIndicativeWarning(scanSession) : null,
+              reason: actionable ? null : resolveRowActionabilityReason(item, scanSession, validityClockMs),
+              sessionId: scanSession?.id ?? null,
+              atMs: validityClockMs,
+            },
           },
           portfolioSelectionByTicker,
         );
       }),
-    [comboCandidateRows, capital, portfolioSelectionByTicker],
+    [comboCandidateRows, capital, portfolioSelectionByTicker, actionableSessionId, scanSession, validityClockMs],
   );
 
   // Lignes visibles du tableau : recherche + filtre Mode (UI seulement, voir
@@ -14185,13 +14438,20 @@ export default function Dashboard() {
     };
   }, [filtered, selectedExpiration]);
   const ibkrBatchByTicker = useMemo(() => {
+    // Lot B : un résultat Shadow Batch n'est rattaché qu'à l'échéance effectivement soumise.
+    if (
+      ibkrBatchResult?.submittedExpiration != null &&
+      normalizeExpirationYmd(ibkrBatchResult.submittedExpiration) !== normalizeExpirationYmd(selectedExpiration)
+    ) {
+      return new Map();
+    }
     const rows = Array.isArray(ibkrBatchResult?.results) ? ibkrBatchResult.results : [];
     return new Map(
       rows
         .map((row) => [String(row?.symbol || "").trim().toUpperCase(), row])
         .filter(([ticker]) => Boolean(ticker))
     );
-  }, [ibkrBatchResult]);
+  }, [ibkrBatchResult, selectedExpiration]);
   const ibkrKeptSymbols = useMemo(() => {
     const rows = Array.isArray(ibkrDirectResult?.shortlist) ? ibkrDirectResult.shortlist : [];
     return new Set(
@@ -14293,7 +14553,14 @@ export default function Dashboard() {
         : [],
     [yahooDiagnostics]
   );
-  const ibkrRejectedCount = Array.isArray(ibkrDirectResult?.rejected) ? ibkrDirectResult.rejected.length : 0;
+  /** Lot B : compteurs de la session affichée seulement (jamais ceux d'une session antérieure). */
+  const sessionPoolMeta =
+    lastScanPoolMeta?.scanSessionId != null && lastScanPoolMeta.scanSessionId === scanSession?.id ? lastScanPoolMeta : {};
+  const ibkrRejectedCount = scanSession?.verdicts?.counts?.confirmedFinancialRejected ??
+    (Array.isArray(ibkrDirectResult?.rejected) ? ibkrDirectResult.rejected.filter((row) => row?.status === "rejected").length : 0);
+  const sourceScanSummary = dataSource === "ibkr_direct"
+    ? `${scanSession?.verdicts?.counts?.confirmedRetained ?? 0} retenus IBKR sur ${scanSession?.verdicts?.counters?.attempted ?? 0} tentatives`
+    : `${scanMeta.kept} retenus Yahoo sur ${scanMeta.scanned} scannés`;
   const ibkrKeptCount = Number.isFinite(Number(ibkrDirectResult?.kept))
     ? Number(ibkrDirectResult.kept)
     : Array.isArray(ibkrDirectResult?.shortlist)
@@ -14545,10 +14812,10 @@ export default function Dashboard() {
     const usableCapital = Number(capital) * (Number(maxCapitalPct) / 100);
     // AF-06 : les compteurs « combo pool » décrivent le pool canonique réellement
     // transmis au moteur, pas les lignes visibles (recherche/tri exclus).
-    const ibkrRejectedRemoved = (comboCandidateRows || []).filter((row) =>
+    const ibkrRejectedRemoved = (comboEngineRows || []).filter((row) =>
       ibkrRejectedSymbols.has(String(row?.ticker || "").trim().toUpperCase())
     ).length;
-    const comboBasePoolCount = (comboCandidateRows || [])
+    const comboBasePoolCount = (comboEngineRows || [])
       .filter((row) => !ibkrRejectedSymbols.has(String(row?.ticker || "").trim().toUpperCase()))
       .map((row) => buildCapitalComboCandidate(row, usableCapital))
       .filter((row) => row?._isCapitalComboEligible)
@@ -14556,7 +14823,7 @@ export default function Dashboard() {
     const comboSummaries = Object.fromEntries(
       _INSP_BUCKET_KEYS.map((bucketKey) => [
         bucketKey,
-        _inspBucketSummary(bucketKey, combos, comboCandidateRows, usableCapital, ibkrRejectedSymbols),
+        _inspBucketSummary(bucketKey, combos, comboEngineRows, usableCapital, ibkrRejectedSymbols),
       ])
     );
     const usableForSAFE =
@@ -14677,7 +14944,8 @@ export default function Dashboard() {
     enrichedCandidates,
     selectedExpiration,
     filtered,
-    comboCandidateRows,
+    actionableComboCandidateRows,
+    comboEngineRows,
     capital,
     maxCapitalPct,
     ibkrRejectedSymbols,
@@ -15013,15 +15281,54 @@ export default function Dashboard() {
   // scan, puis poste l'archive sans bloquer ni throw. Déféré au prochain tick
   // pour laisser la dérivation du funnel se stabiliser (même pattern que
   // logScanDisplayResult).
-  const archiveScanFunnel = useCallback(({ scanSessionId, scanTimestamp, captureSource, sourceOverrides } = {}) => {
+  // Lot B : entrées du funnel (Pool, watchlist, tickers, échéance) figées au lancement de la
+  // session ; un Reload, une reconstruction ou un changement de Pool pendant la session ne
+  // contaminent ni ses archives, ni ses compteurs, ni ses libellés.
+  const funnelLaunchInputsRef = useRef({});
+  funnelLaunchInputsRef.current = {
+    watchlistStats,
+    watchlistTickers: watchlistTickers ?? [],
+    watchlistRejectedBySymbol,
+    watchlistTruncatedSymbols,
+    cryptoBlockedRemovedSymbols,
+    tickersForScan,
+    preIbkrPoolMode,
+    researchExpandedPool,
+  };
+  const sessionFunnelInputsRef = useRef({ sessionId: null, inputs: null });
+
+  const archiveScanFunnel = useCallback(({ scanSessionId, scanTimestamp, captureSource, sourceOverrides, integrity, sourceSnapshot } = {}) => {
     if (!scanSessionId) return;
     setTimeout(() => {
       try {
-        const sources = {
-          ...(scanFunnelArchiveSourcesRef.current || {}),
-          ...(sourceOverrides && typeof sourceOverrides === "object" ? sourceOverrides : {}),
-        };
-        const selectedExpiration = normalizeExpirationYmd(selectedExpirationRef.current);
+        // Lot B : les sources lues dans le ref doivent appartenir à la session archivée.
+        if (!sourceSnapshot && activeScanSessionRef.current?.id !== scanSessionId) {
+          console.warn("[SCAN_FUNNEL_ARCHIVE_SKIP]", { scanSessionId, reason: "session_superseded" });
+          return;
+        }
+        const current = sourceSnapshot?.sources ?? scanFunnelArchiveSourcesRef.current ?? {};
+        const overrides = sourceOverrides && typeof sourceOverrides === "object" ? sourceOverrides : {};
+        let sources = { ...current, ...overrides };
+        const launch = sourceSnapshot?.launch ??
+          (sessionFunnelInputsRef.current?.sessionId === scanSessionId ? sessionFunnelInputsRef.current.inputs : null);
+        if (launch) {
+          sources = {
+            ...sources,
+            funnelRows: buildYahooIbkrFunnel({
+              ...launch,
+              yahooRejectedBySymbol: current.yahooRejectedBySymbol,
+              yahooErrorsBySymbol: current.yahooErrorsBySymbol,
+              yahooReturnedCandidates: current.yahooReturnedCandidates,
+              ibkrDirectSentTickers: sources.ibkrDirectSentTickers,
+              ibkrDirectResult: sources.ibkrDirectResult,
+            }),
+            tickersForScan: launch.tickersForScan,
+            watchlistRejectedBySymbol: launch.watchlistRejectedBySymbol,
+            cryptoBlockedRemovedSymbols: launch.cryptoBlockedRemovedSymbols,
+            poolSource: overrides.poolSource ?? launch.poolSource ?? sources.poolSource,
+          };
+        }
+        const selectedExpiration = normalizeExpirationYmd(sourceSnapshot?.expiration ?? selectedExpirationRef.current);
         const ts = scanTimestamp ?? new Date().toISOString();
         const hasFunnel = Array.isArray(sources.funnelRows) && sources.funnelRows.length > 0;
         const payload = buildScanFunnelArchivePayload({
@@ -15033,7 +15340,11 @@ export default function Dashboard() {
           captureSource,
           metadata: {
             archiveComplete: hasFunnel,
+            // Lot B : complétude structurelle du funnel ≠ validation financière (voir integrity).
+            funnelComplete: hasFunnel,
+            launchSourcesFrozen: Boolean(launch),
             ...(hasFunnel ? {} : { reason: "funnel_sources_unavailable_at_capture" }),
+            ...(integrity && typeof integrity === "object" ? { integrity } : {}),
           },
         });
         callScanFunnelArchive(payload);
@@ -15045,6 +15356,36 @@ export default function Dashboard() {
       }
     }, 0);
   }, []);
+
+  const archiveIbkrTerminalSession = useCallback(({
+    scanSessionId, scanTimestamp, captureSource, kind, result, verdicts, outcome, applied = [],
+    technicalContext = null, sourceSnapshot, poolSource,
+  }) => {
+    if (!captureSource) return;
+    const { status, reason, actionable, validatedCount, transportComplete, financialComplete } = outcome;
+    archiveScanFunnel({
+      scanSessionId, scanTimestamp, captureSource, sourceSnapshot,
+      integrity: {
+        sessionKind: kind, status, statusReason: reason, verdicts: result.integrity.verdicts,
+        transportComplete, financialComplete, executable: actionable,
+        transportRetainedCount: verdicts.counts.confirmedRetained,
+        financiallyAdmissibleCount: validatedCount, validatedDisplayedCount: validatedCount,
+        displayedCount: applied.length,
+        technicalContext: technicalContext?.sessionId ? {
+          sessionId: technicalContext.sessionId,
+          origin: technicalContext.origin ?? null,
+          capturedAt: technicalContext.capturedAt ?? null,
+          reused: technicalContext.sessionId !== scanSessionId,
+        } : null,
+      },
+      sourceOverrides: {
+        ibkrDirectResult: result,
+        ibkrDirectSentTickers: [...verdicts.transmitted],
+        ...(poolSource ? { poolSource } : {}),
+        displayedSymbols: applied.map((c) => String(c?.ticker || c?.symbol || "").trim().toUpperCase()).filter(Boolean),
+      },
+    });
+  }, [archiveScanFunnel]);
 
   const exportYahooIbkrFunnelCsv = useCallback(() => {
     const header = [
@@ -15080,30 +15421,35 @@ export default function Dashboard() {
     URL.revokeObjectURL(url);
   }, [yahooIbkrFunnelList]);
 
-  const rememberTechnicalCandidates = useCallback((items) => {
-    if (!Array.isArray(items) || items.length === 0) return;
-    const store = technicalCandidatesRef.current;
-    for (const item of items) {
+  /**
+   * Lot B — enregistre la table technique Yahoo d'UNE session (remplace la précédente).
+   * Lignes Yahoo seulement ; première occurrence par symbole (rang Yahoo).
+   */
+  const rememberTechnicalCandidates = useCallback((items, { sessionId = null, expiration = null, origin = "yahoo_session", capturedAt = null } = {}) => {
+    const bySymbol = new Map();
+    for (const item of Array.isArray(items) ? items : []) {
       if (!item || typeof item !== "object") continue;
-      const keys = buildCandidateLookupKeys(item);
-      if (!keys.length) continue;
-      for (const key of keys) {
-        const existing = store.get(key);
-        if (!existing) {
-          store.set(key, item);
-          continue;
-        }
-        const existingScore = technicalCompletenessScore(existing);
-        const incomingScore = technicalCompletenessScore(item);
-        if (incomingScore > existingScore) {
-          store.set(key, item);
-        }
+      if (item.optionsSource === "IBKR live") continue;
+      for (const key of buildCandidateLookupKeys(item)) {
+        if (!bySymbol.has(key)) bySymbol.set(key, item);
       }
     }
+    technicalCandidatesRef.current = {
+      sessionId,
+      expiration: normalizeExpirationYmd(expiration),
+      bySymbol,
+      // Lot B : origine et date du contexte technique (réutilisation par le panneau manuel).
+      origin,
+      capturedAt: capturedAt ?? (origin === "yahoo_session" ? new Date().toISOString() : null),
+    };
   }, []);
 
+  /**
+   * @param {any} payload  payload IBKR (déjà restreint aux retenus confirmés de la session)
+   * @param {{ sessionId?: string|null, expirationYmd?: string|null, technicalContext?: { sessionId: string|null, expiration: string|null, bySymbol: Map<string, any> } | null, retainedSymbols?: string[]|null }} [context]
+   */
   const applyIbkrDirectShortlistToPrimary = useCallback(
-    (payload) => {
+    (payload, context = {}) => {
       if (payload?.ok !== true) return false;
       if (!ibkrPayloadExpirationMatchesSelected(payload, selectedExpirationRef.current)) {
         console.warn("Ignored stale scan payload: IBKR primary expiration mismatch vs selection", {
@@ -15118,18 +15464,58 @@ export default function Dashboard() {
           ? payload.shortlistDev
           : [];
       if (shortlistNorm.length === 0) return false;
-      rememberTechnicalCandidates(activeCandidates);
-      rememberTechnicalCandidates(backendCandidates);
-      rememberTechnicalCandidates(mergedIbkrYahooCandidates);
+      const sessionId = context?.sessionId ?? null;
+      const expirationYmd =
+        normalizeExpirationYmd(context?.expirationYmd) ?? normalizeExpirationYmd(selectedExpirationRef.current);
+      // Contexte technique : uniquement les lignes Yahoo de la session concernée, à la même échéance.
+      const technical = context?.technicalContext ?? null;
+      const technicalBySymbol =
+        technical?.bySymbol instanceof Map && normalizeExpirationYmd(technical.expiration) === expirationYmd
+          ? technical.bySymbol
+          : null;
+      const retainedSymbols = Array.isArray(context?.retainedSymbols) ? new Set(context.retainedSymbols) : null;
 
-      const mappedAll = shortlistNorm.map((ibkrCandidate, index) => {
+      const validationNowMs = Date.now();
+      const technicalProvenance = technicalBySymbol
+        ? {
+            sessionId: technical?.sessionId ?? null,
+            origin: technical?.origin ?? "unknown",
+            capturedAt: technical?.capturedAt ?? null,
+            reused: (technical?.sessionId ?? null) !== sessionId,
+          }
+        : null;
+      const ranked = shortlistNorm.map((ibkrCandidate, index) => {
         const lookupKeys = buildCandidateLookupKeys(ibkrCandidate);
-        const yahooCandidate =
-          lookupKeys
-            .map((key) => technicalCandidatesRef.current.get(key) ?? yahooCandidateByTicker.get(key))
-            .find(Boolean) ?? null;
-        return mergeIbkrIntoDashboardCandidate(yahooCandidate, ibkrCandidate, index, selectedExpiration);
+        const yahooCandidate = technicalBySymbol
+          ? lookupKeys.map((key) => technicalBySymbol.get(key)).find(Boolean) ?? null
+          : null;
+        const merged = applyIbkrProvenanceOverlay(
+          mergeIbkrIntoDashboardCandidate(yahooCandidate, ibkrCandidate, index, expirationYmd),
+          ibkrCandidate,
+          yahooCandidate
+        );
+        return {
+          ...merged,
+          scanSessionId: sessionId,
+          technicalSessionId: yahooCandidate ? technical?.sessionId ?? null : null,
+          technicalProvenance: yahooCandidate ? technicalProvenance : null,
+          ibkrValidation: validateIbkrRowForSession({
+            ibkrRow: ibkrCandidate,
+            mergedRow: merged,
+            sessionId,
+            expirationYmd,
+            retainedSymbols,
+            nowMs: validationNowMs,
+          }),
+        };
       }).sort(sortByLiveActionability);
+      // Lot B : admissibilité vérifiée AVANT de remplir le plafond d'affichage. Partition stable :
+      // l'ordre du tri live est conservé dans chaque groupe ; une ligne non validée (cotation
+      // différée, contrat incohérent...) ne peut plus évincer une ligne admissible.
+      const mappedAll = [
+        ...ranked.filter((row) => row.ibkrValidation?.validated === true),
+        ...ranked.filter((row) => row.ibkrValidation?.validated !== true),
+      ];
       const finalDisplayedTarget = Number.isFinite(Number(payload?.finalDisplayedTarget))
         ? Math.max(1, Number(payload.finalDisplayedTarget))
         : 10;
@@ -15156,36 +15542,54 @@ export default function Dashboard() {
       setScanError("");
       return mapped;
     },
-    [
-      selectedExpiration,
-      yahooCandidateByTicker,
-      activeCandidates,
-      backendCandidates,
-      mergedIbkrYahooCandidates,
-      rememberTechnicalCandidates,
-    ]
+    []
   );
 
   const isRefreshingRef = useRef(false);
   const runAutoIbkrDirectScanRef = useRef(null);
 
+  /** Lot B : met à jour le statut d'une session seulement si elle est encore la session active. */
+  const updateScanSession = useCallback((sessionId, patch) => {
+    if (!sessionId || activeScanSessionRef.current?.id !== sessionId) return false;
+    setScanSession((prev) => (prev && prev.id === sessionId ? { ...prev, ...patch } : prev));
+    return true;
+  }, []);
+
   const captureWheelJournalSnapshot = useCallback(
-    async ({ candidates, scanSessionId, scanTimestamp, source }) => {
-      const captureTopN = Number(autoJournalPop);
+    async ({ candidates, scanSessionId, scanTimestamp, source, rejectedSymbols = null, captureMode = null, sessionStatus = null }) => {
+      // Lot B : mode de capture figé au lancement si fourni ; rejets de la SESSION capturée
+      // (jamais ceux d'un rendu antérieur) ; lignes validées IBKR de cette session seulement.
+      const journalMode = captureMode ?? autoJournalPop;
+      const captureTopN = Number(journalMode);
+      const sessionRejected =
+        rejectedSymbols instanceof Set
+          ? rejectedSymbols
+          : new Set((Array.isArray(rejectedSymbols) ? rejectedSymbols : []).map((s) => String(s || "").trim().toUpperCase()));
       const selectedExpiration = normalizeExpirationYmd(selectedExpirationRef.current);
 
       // Apply the same guards the dashboard uses:
-      // 1. Exclude IBKR-rejected symbols (ibkrRejectedSymbols mirrors ibkrDirectResult.rejected)
+      // 1. Exclude IBKR-rejected symbols of the captured session (payload.rejected of that session)
       // 2. Exclude candidates whose embedded expiration fields don't match the active selection
+      // 3. Lot B : keep only rows carrying a successful IBKR validation of that same session
       // Slice to captureTopN AFTER filtering so Top N means N *admissible* candidates.
+      // 4. Lot B : session complète et validée seulement (jamais une session incomplète) ;
+      //    contexte technique garanti ; admission PAR JAMBE (contrat admissible et encore valide,
+      //    carnet valide, aucun veto R1) et POP associée au contrat de la jambe.
       const rawCount = Array.isArray(candidates) ? candidates.length : 0;
-      const finalCandidates = (Array.isArray(candidates) ? candidates : [])
+      const captureNowMs = Date.now();
+      const sessionValidated = sessionStatus === SCAN_DATA_STATUS.VALIDATED;
+      const finalCandidates = (sessionValidated && Array.isArray(candidates) ? candidates : [])
         .filter((c) => {
           const sym = String(c?.ticker || "").trim().toUpperCase();
-          if (sym && ibkrRejectedSymbols.has(sym)) return false;
+          if (sym && sessionRejected.has(sym)) return false;
           if (!candidateRowMatchesSelectedExpiration(c, selectedExpiration)) return false;
+          if (c?.ibkrValidation?.validated !== true || c.ibkrValidation.sessionId !== scanSessionId) return false;
+          if (c?.scanSessionId !== scanSessionId) return false;
+          if (!isTechnicalContextGuaranteed(c?.technicalProvenance, captureNowMs)) return false;
           return true;
         })
+        .map((c) => buildJournalAdmissibleRow(c, captureNowMs))
+        .filter(Boolean)
         .slice(0, captureTopN);
 
       const compactCandidates = finalCandidates.map(buildAutoJournalCandidatePayload);
@@ -15195,17 +15599,17 @@ export default function Dashboard() {
 
       console.info("[AUTO_JOURNAL_CAPTURE_ATTEMPT]", {
         scanSessionId,
-        autoJournalPop,
+        autoJournalPop: journalMode,
         captureTopN,
         rawCandidates: rawCount,
         compactCandidates: compactCandidates.length,
         approxPayloadKb,
-        ibkrRejectedCount: ibkrRejectedSymbols.size,
+        ibkrRejectedCount: sessionRejected.size,
         selectedExpiration,
         source,
       });
 
-      if (autoJournalPop === "off") {
+      if (journalMode === "off") {
         console.log("[AUTO_JOURNAL_SKIP]", {
           reason: "off",
           scanSessionId,
@@ -15216,11 +15620,12 @@ export default function Dashboard() {
 
       if (finalCandidates.length === 0) {
         console.log("[AUTO_JOURNAL_SKIP]", {
-          reason: "no_final_candidates",
+          reason: sessionValidated ? "no_final_candidates" : "session_not_validated",
           scanSessionId,
           source,
+          sessionStatus,
           rawCandidatesLength: rawCount,
-          ibkrRejectedCount: ibkrRejectedSymbols.size,
+          ibkrRejectedCount: sessionRejected.size,
         });
         return null;
       }
@@ -15251,11 +15656,15 @@ export default function Dashboard() {
         });
         const capturedCount = Number(payload?.captured ?? payload?.inserted ?? 0);
         if (Number.isFinite(capturedCount) && capturedCount >= 0) {
-          setLastJournalPopCaptured(capturedCount);
-          setLastScanPoolMeta((prev) => ({
-            ...prev,
-            journalPopCaptured: capturedCount,
-          }));
+          // Lot B : compteur rattaché à SA session (jamais à une session lancée entre-temps).
+          if (activeScanSessionRef.current?.id === scanSessionId) {
+            setLastJournalPopCaptured(capturedCount);
+            setLastScanPoolMeta((prev) =>
+              prev?.scanSessionId == null || prev.scanSessionId === scanSessionId
+                ? { ...prev, journalPopCaptured: capturedCount }
+                : prev
+            );
+          }
         }
         return payload;
       } catch (error) {
@@ -15272,24 +15681,45 @@ export default function Dashboard() {
         return null;
       }
     },
-    [autoJournalPop, ibkrRejectedSymbols]
+    [autoJournalPop]
   );
 
   const runAutoIbkrDirectScan = useCallback(
     async (ibkrAutoInput) => {
-      if (!autoIbkrDirectScan) return;
-      if (!ibkrAutoInput || typeof ibkrAutoInput !== "object") return;
+      // Lot B : retourne toujours un résultat explicite { launched, status, reason } ; les
+      // indicateurs de lancement/réussite de l'appelant en dépendent.
+      if (!autoIbkrDirectScan) return { launched: false, status: null, reason: "ibkr_auto_disabled" };
+      if (!ibkrAutoInput || typeof ibkrAutoInput !== "object") {
+        return { launched: false, status: null, reason: "invalid_input" };
+      }
 
       const scanId = ibkrAutoInput.scanId != null ? String(ibkrAutoInput.scanId) : "no-scan-id";
+      const sessionId = ibkrAutoInput.sessionId != null ? String(ibkrAutoInput.sessionId) : null;
+      const isSessionCurrent = () => !sessionId || activeScanSessionRef.current?.id === sessionId;
       const { mode, orderedSymbols, expirationYmd, candidateBySymbol } = ibkrAutoInput;
       const scanTimestamp =
         ibkrAutoInput.scanTimestamp != null ? String(ibkrAutoInput.scanTimestamp) : new Date().toISOString();
       const expLocked = expirationYmd != null ? String(expirationYmd).trim() : "";
-      if (!expLocked) return;
+      if (!expLocked) return { launched: false, status: null, reason: "expiration_missing" };
       if (normalizeExpirationYmd(selectedExpirationRef.current) !== normalizeExpirationYmd(expLocked)) {
-        return;
+        return { launched: false, status: SCAN_DATA_STATUS.INVALIDATED, reason: "expiration_changed" };
+      }
+      if (!isSessionCurrent()) {
+        return { launched: false, status: SCAN_DATA_STATUS.INVALIDATED, reason: "session_superseded" };
       }
 
+      // Lot B (B2) : Depth et clientId IBKR figés au lancement de la session. Ces constantes masquent
+      // volontairement l'état du rendu courant ; le bloc plafond et la boucle IBKR restent inchangés.
+      const frozenIbkrConfig = ibkrAutoInput.frozenIbkrConfig;
+      if (
+        !frozenIbkrConfig ||
+        frozenIbkrConfig.ibkrAutoMaxTickers === undefined ||
+        frozenIbkrConfig.ibkrAutoClientIdStart === undefined
+      ) {
+        return { launched: false, status: SCAN_DATA_STATUS.IBKR_FAILED, reason: "ibkr_frozen_config_missing" };
+      }
+      const ibkrAutoMaxTickers = frozenIbkrConfig.ibkrAutoMaxTickers;
+      const ibkrAutoClientIdStart = frozenIbkrConfig.ibkrAutoClientIdStart;
       const finalTargetRaw = Number(ibkrAutoMaxTickers) || 20;
       const finalTarget = Math.min(400, Math.max(10, finalTargetRaw));
       const hardEvaluationCap = finalTarget;
@@ -15402,7 +15832,7 @@ export default function Dashboard() {
         setTimeout(() => {
           setTimeout(() => logScanDisplayResult(scanId, displaySnapshotRef), 0);
         }, 0);
-        return;
+        return { launched: false, status: SCAN_DATA_STATUS.INCOMPLETE, reason: "watchlist_fallback_forbidden" };
       }
 
       setIbkrAutoTickerSource(sourceTag);
@@ -15412,7 +15842,7 @@ export default function Dashboard() {
         setTimeout(() => {
           setTimeout(() => logScanDisplayResult(scanId, displaySnapshotRef), 0);
         }, 0);
-        return;
+        return { launched: false, status: SCAN_DATA_STATUS.INCOMPLETE, reason: "empty_ibkr_pool" };
       }
 
       setRefreshStage("Étape 2/2 : IBKR Direct Scan — options live");
@@ -15430,9 +15860,52 @@ export default function Dashboard() {
             : "audit_depth_cap",
       });
       console.warn("[IBKR_AUTO_SEND]", { scanId, source: sourceTag, pool: candidatePool, expirationYmd: expLocked });
+      /** Lot B (B6) : lots réellement transmis, pour la partition exacte des verdicts. */
+      const batches = [];
+      const payloads = [];
+      const testedSymbols = [];
+      const ibkrTransport = callIbkrDirectScan;
+      const mergeProgress = () => mergeIbkrProgressPayloads({
+        baseExpiration: expLocked, payloads, testedSymbols,
+        finalDisplayedTarget: finalTarget, poolSize: candidatePool.length,
+      });
+      const publishIbkrResult = (payload, verdicts, verdictSummary) => {
+        Object.assign(payload, {
+          scanSessionId: sessionId,
+          integrity: {
+            scanSessionId: sessionId,
+            sessionKind: "auto",
+            verdicts: verdictSummary,
+            bySymbol: verdicts.bySymbol,
+            retainedSymbols: [...verdicts.retainedSymbols],
+          },
+        });
+        setIbkrDirectResult(payload);
+        setLastScanPoolMeta((prev) => ({
+          ...prev,
+          scanSessionId: sessionId,
+          ibkrTested: verdicts.transmittedCount,
+          ibkrRetained: verdicts.counts.confirmedRetained,
+          ibkrCounters: { ...verdicts.counters },
+          ibkrAuditDepth: finalTarget,
+        }));
+      };
+      const finishIbkrSession = ({ payload, verdicts, outcome, applied = [], error = null }) => {
+        const { status, reason, actionable, validatedCount, transportComplete, financialComplete, indicative } = outcome;
+        updateScanSession(sessionId, {
+          status, statusReason: reason, actionable, indicative: indicative === true, ibkrError: error, verdicts: payload.integrity.verdicts,
+          validatedCount, displayedCount: applied.length, transportComplete, financialComplete,
+        });
+        archiveIbkrTerminalSession({
+          scanSessionId: scanId,
+          scanTimestamp,
+          captureSource: "ibkr_auto_final",
+          kind: "auto", result: payload, verdicts, outcome, applied,
+          poolSource: ibkrAutoInput.poolSource,
+        });
+        return { launched: true, status, reason, ...(error ? { error } : {}) };
+      };
       try {
-        const payloads = [];
-        const testedSymbols = [];
         const retainedSymbols = new Set();
         // Gros lots IBKR (défaut 50) au lieu de 10 puis 5+5+5 : 1 lot pour Depth <= 50.
         const ibkrScanBatchSize = await fetchIbkrScanBatchSize();
@@ -15445,6 +15918,16 @@ export default function Dashboard() {
           ),
           requestedDepth: finalTarget,
         });
+        // Lot B (B1/B6) : transport lié à la session (lots bruts consignés, arrêt si la session est
+        // remplacée, réponse assainie par les verdicts du lot : shortlist = retenus confirmés parmi
+        // les symboles transmis). La boucle ci-dessous est inchangée.
+        const callIbkrDirectScan = createSessionBoundIbkrCaller({
+          call: ibkrTransport,
+          isSessionCurrent,
+          batches,
+          sessionId,
+          expectedExpiration: expLocked,
+        });
         let cursor = 0;
         while (cursor < hardEvaluationCap && retainedSymbols.size < desiredFinalKept) {
           const remainingToEvaluate = hardEvaluationCap - cursor;
@@ -15454,7 +15937,7 @@ export default function Dashboard() {
           testedSymbols.push(...batch);
           setIbkrDirectSentTickers([...testedSymbols]);
           setRefreshStage(
-            `Étape 2/2 : IBKR Direct Scan — ${testedSymbols.length}/${hardEvaluationCap} testés`
+            `Étape 2/2 : IBKR Direct Scan — ${testedSymbols.length}/${hardEvaluationCap} tentés`
           );
           const batchPayload = await callIbkrDirectScan({
             tickers: batch,
@@ -15479,15 +15962,23 @@ export default function Dashboard() {
           finalDisplayedTarget: finalTarget,
           poolSize: candidatePool.length,
         });
+        // Lot B (B6) : `payloads` est déjà assaini lot par lot par le transport de session ; la
+        // partition exacte est recalculée sur les lots bruts consignés (`batches`).
+        const verdicts = classifyIbkrVerdicts({ batches, expectedExpiration: expLocked });
+        const verdictSummary = summarizeIbkrVerdicts(verdicts);
+        console.log("[IBKR_VERDICT_PARTITION]", { scanId, sessionId, ...verdictSummary });
         if (
-          normalizeExpirationYmd(selectedExpirationRef.current) !== normalizeExpirationYmd(expLocked)
+          normalizeExpirationYmd(selectedExpirationRef.current) !== normalizeExpirationYmd(expLocked) ||
+          !isSessionCurrent()
         ) {
           console.warn(
             "Ignored stale scan payload: IBKR Direct received after expiration changed during request",
             { scanId, lockedExpiration: expLocked, current: selectedExpirationRef.current }
           );
-          return;
+          return { launched: true, status: SCAN_DATA_STATUS.INVALIDATED, reason: "expiration_changed" };
         }
+        publishIbkrResult(payload, verdicts, verdictSummary);
+        const transportOutcome = resolveIbkrSessionOutcome({ verdicts, appliedRows: [] });
         if (!ibkrPayloadExpirationMatchesSelected(payload, expLocked)) {
           console.warn(
             "Ignored stale scan payload: IBKR Direct payload expiration mismatch vs selection",
@@ -15499,7 +15990,10 @@ export default function Dashboard() {
               normalizedLocked: normalizeExpirationYmd(expLocked),
             }
           );
-          return;
+          return finishIbkrSession({ payload, verdicts, outcome: {
+            ...transportOutcome, status: SCAN_DATA_STATUS.IBKR_FAILED,
+            reason: "ibkr_payload_expiration_mismatch", actionable: false, financialComplete: false,
+          } });
         }
         const spreadDiag = countIbkrRetainedSafeSpreadBuckets(payload?.shortlist);
         const rejAgg = aggregateIbkrRejectedReasons(payload?.rejected || [], 10);
@@ -15521,72 +16015,91 @@ export default function Dashboard() {
           retainedSafeSpreadGt20Pct: spreadDiag.retainedSafeSpreadGt20Pct,
           tickersSent: testedSymbols,
         });
-        const emptySuspicious = isIbkrDirectScanSuspiciousEmpty(payload);
-        setIbkrDirectResult(payload);
-        const testedCount = Array.isArray(payload?.testedSymbols)
-          ? payload.testedSymbols.length
-          : testedSymbols.length;
-        const retainedCount = Number.isFinite(Number(payload?.kept))
-          ? Number(payload.kept)
-          : Array.isArray(payload?.shortlist)
-          ? payload.shortlist.length
-          : 0;
-        setLastScanPoolMeta((prev) => ({
-          ...prev,
-          ibkrTested: testedCount,
-          ibkrRetained: retainedCount,
-          ibkrAuditDepth: finalTarget,
-        }));
-        if (emptySuspicious) {
-          setIbkrDirectError(IBKR_TWS_EMPTY_MESSAGE);
-          setRefreshStage("IBKR : aucune donnée par symbole — vérifie TWS / IB Gateway.");
-        } else {
-          const applied = applyIbkrDirectShortlistToPrimary(payload);
-          const warnings = Array.isArray(payload?.warnings) ? payload.warnings : [];
-          if (!applied) {
-            const slen = Array.isArray(payload?.shortlist) ? payload.shortlist.length : 0;
-            if (slen === 0) {
-              setIbkrDirectError(buildIbkrZeroKeptUserMessage(payload));
-              setRefreshStage("IBKR : 0 retenu — détail dans le panneau et la console.");
-            } else {
-              setIbkrDirectError(
-                "IBKR : réponse non appliquée (données incohérentes ou expiration). Shortlist actuelle conservée."
-              );
-              setRefreshStage("IBKR : application annulée — shortlist conservée.");
-            }
-          } else if (warnings.includes("ibkr_shadow_batch_timeout")) {
-            setIbkrDirectError("");
-            setRefreshStage("Timeout IBKR : réduire IBKR Audit Depth. Yahoo/fallback conservé.");
-          } else {
-            void captureWheelJournalSnapshot({
-              candidates: applied,
-              scanSessionId: scanId,
-              scanTimestamp,
-              source: "ibkr_auto_final",
-            });
-            archiveScanFunnel({
-              scanSessionId: scanId,
-              scanTimestamp,
-              captureSource: "ibkr_auto_final",
-              sourceOverrides: {
-                ibkrDirectResult: payload,
-                ibkrDirectSentTickers: testedSymbols,
-                displayedSymbols: applied.map((c) =>
-                  String(c?.ticker || c?.symbol || "").trim().toUpperCase()
-                ).filter(Boolean),
-              },
-            });
-            setIbkrDirectError("");
-            setRefreshStage(
-              payload.kept >= finalTarget
-                ? "Terminé : top trades finaux appliqués après tri live"
-                : `Seulement ${payload.kept} retenus IBKR disponibles dans le bassin Yahoo testé.`
-            );
-          }
+        // Lot B : causes de lot (timeout global sous HTTP 200, enveloppe incohérente, avertissement)
+        // classées AVANT le diagnostic « réponse vide » ; statut terminal par la fonction partagée.
+        if (transportOutcome.status === SCAN_DATA_STATUS.IBKR_FAILED) {
+          const emptySuspicious = isIbkrDirectScanSuspiciousEmpty(payload);
+          const failureMessage =
+            transportOutcome.reason === "ibkr_empty_response" || (emptySuspicious && verdicts.batchFailures.length === 0)
+              ? IBKR_TWS_EMPTY_MESSAGE
+              : `IBKR : aucun verdict exploitable (${transportOutcome.reason}).`;
+          setIbkrDirectError(failureMessage);
+          setRefreshStage(`IBKR : ${transportOutcome.reason} — lignes Yahoo non actionnables.`);
+          return finishIbkrSession({ payload, verdicts, outcome: transportOutcome, error: failureMessage });
         }
+        const applied = applyIbkrDirectShortlistToPrimary(payload, {
+          sessionId,
+          expirationYmd: expLocked,
+          technicalContext: ibkrAutoInput.technicalContext ?? null,
+          retainedSymbols: verdicts.retainedSymbols,
+        });
+        if (!applied) {
+          const slen = Array.isArray(payload?.shortlist) ? payload.shortlist.length : 0;
+          if (slen === 0) {
+            const complete = transportOutcome.status === SCAN_DATA_STATUS.VALIDATED;
+            setIbkrDirectError(complete ? "" : buildIbkrZeroKeptUserMessage(payload));
+            setRefreshStage(complete
+              ? "IBKR : scan complet, aucune opportunité."
+              : `IBKR : scan incomplet (${transportOutcome.reason}). Lignes Yahoo non actionnables.`);
+            return finishIbkrSession({ payload, verdicts, outcome: transportOutcome });
+          }
+          setIbkrDirectError(
+            "IBKR : réponse non appliquée (données incohérentes ou expiration). Lignes Yahoo non actionnables."
+          );
+          setRefreshStage("IBKR : application annulée — lignes Yahoo consultables, non actionnables.");
+          return finishIbkrSession({ payload, verdicts, outcome: {
+            ...transportOutcome, status: SCAN_DATA_STATUS.IBKR_FAILED,
+            reason: "ibkr_result_not_applied", actionable: false, financialComplete: false,
+          } });
+        }
+        // Lot B : statut dérivé des résultats observés (erreurs, timeouts, réponses manquantes,
+        // conflits => incomplet, jamais validé) ; une session incomplète n'est pas exécutable.
+        const outcome = resolveIbkrSessionOutcome({ verdicts, appliedRows: applied });
+        const finalStatus = outcome.status;
+        const finalReason = outcome.reason;
+        const terminal = finishIbkrSession({ payload, verdicts, outcome, applied });
+        if (finalStatus === SCAN_DATA_STATUS.VALIDATED && outcome.actionable) {
+          void captureWheelJournalSnapshot({
+            candidates: applied,
+            scanSessionId: scanId,
+            scanTimestamp,
+            source: "ibkr_auto_final",
+            rejectedSymbols: (payload?.rejected || []).map((row) => row?.symbol),
+            captureMode: ibkrAutoInput.captureMode ?? null,
+            sessionStatus: finalStatus,
+          });
+        } else {
+          console.log("[AUTO_JOURNAL_SKIP]", { reason: "scan_not_validated", scanSessionId: scanId, status: finalStatus, statusReason: finalReason });
+        }
+        setIbkrDirectError("");
+        setRefreshStage(
+          outcome.indicative
+            ? `${closedMarketIndicativeWarning(outcome)}. Journal POP non capturé.`
+            : finalReason === "ibkr_batch_timeout"
+            ? "Timeout IBKR : réduire IBKR Audit Depth. Scan incomplet — non exécutable, Journal POP non capturé."
+            : finalStatus !== SCAN_DATA_STATUS.VALIDATED
+            ? `Scan incomplet : ${finalReason} — non exécutable, Journal POP non capturé.`
+            : payload.kept >= finalTarget
+            ? "Terminé : top trades finaux appliqués après tri live"
+            : `Seulement ${payload.kept} retenus IBKR disponibles dans le bassin Yahoo testé.`
+        );
+        return terminal;
       } catch (err) {
-        setIbkrDirectError(String(err?.message || err || "IBKR Direct Scan indisponible"));
-        setRefreshStage("IBKR Direct Scan indisponible. Yahoo/fallback conservé.");
+        const message = String(err?.message || err || "IBKR Direct Scan indisponible");
+        if (err instanceof IbkrSessionSupersededError || !isSessionCurrent()) {
+          // Lot B (B1) : réponse d'une session invalidée ignorée, aucun lot supplémentaire envoyé.
+          console.warn("[IBKR_AUTO_STALE_SESSION]", { scanId, sessionId, transmittedBatches: batches.length });
+          return { launched: true, status: SCAN_DATA_STATUS.INVALIDATED, reason: "session_superseded_during_ibkr" };
+        }
+        // Lot B (B5) : erreur IBKR distincte d'une erreur Yahoo ; aucune relance IBKR.
+        const failedClassification = classifyIbkrVerdicts({ batches, expectedExpiration: expLocked });
+        const failedVerdicts = summarizeIbkrVerdicts(failedClassification);
+        const payload = mergeProgress();
+        publishIbkrResult(payload, failedClassification, failedVerdicts);
+        setIbkrDirectError(message);
+        setRefreshStage("IBKR Direct Scan indisponible. Lignes Yahoo consultables, non actionnables.");
+        const outcome = resolveIbkrSessionOutcome({ verdicts: failedClassification });
+        return finishIbkrSession({ payload, verdicts: failedClassification, outcome, error: message });
       } finally {
         setIbkrDirectLoading(false);
         setIbkrMemoryRefreshKey((v) => v + 1);
@@ -15597,13 +16110,13 @@ export default function Dashboard() {
     },
     [
       autoIbkrDirectScan,
-      ibkrAutoMaxTickers,
-      ibkrAutoClientIdStart,
       candidateByTickerForPreIbkr,
       selectedExpiration,
       applyIbkrDirectShortlistToPrimary,
       captureWheelJournalSnapshot,
       displaySnapshotRef,
+      updateScanSession,
+      archiveIbkrTerminalSession,
     ]
   );
 
@@ -15616,9 +16129,14 @@ export default function Dashboard() {
       console.log("[REFRESH_GUARD] refresh already in progress, ignoring duplicate trigger");
       return;
     }
+    // Lot B : une validation IBKR manuelle en vol n'est jamais mélangée à une session automatique.
+    if (manualIbkrSessionRef.current) {
+      console.log("[REFRESH_GUARD] manual IBKR validation in progress, ignoring refresh trigger");
+      return;
+    }
     isRefreshingRef.current = true;
-    const scanId = formatScanSessionId(new Date());
     const scanTimestamp = new Date().toISOString();
+    let scanId = null;
     try {
     // Garde-fou marché fermé : ne pas lancer le scan avec une expiration sur un jour fermé
     // (week-end / férié US) si aucune date d'expiration ouverte ne peut être déterminée.
@@ -15637,23 +16155,6 @@ export default function Dashboard() {
       return;
     }
     const shouldRunAutoIbkr = options?.runIbkr !== false && autoIbkrDirectScan;
-    console.log("[SCAN_START]", {
-      scanId,
-      selectedExpiration: selectedExpirationRef.current,
-      topN,
-      ibkrAutoMaxTickers,
-      watchlistTickersLength: watchlistTickers?.length ?? null,
-    });
-    console.log("[SCAN_DEBUG] watchlistTickers.length", watchlistTickers?.length ?? null);
-    const marketClosed = isUsMarketClosedNow();
-    setClosedMarketCacheFallback(false);
-    setBackendShortlistDevScan(false);
-    setYahooScanCapacity(null);
-    setRefreshStage("Étape 1/2 : Yahoo/yfinance — contexte technique");
-
-    let tickers = [];
-    let poolSource = "strict_watchlist";
-    let usedFallbackUltimate = false;
 
     const resolved = resolvePreIbkrTickers({
       watchlistTickers,
@@ -15662,9 +16163,76 @@ export default function Dashboard() {
       researchExpandedLimit,
       fallbackTickers: FALLBACK_TICKERS,
     });
-    tickers = resolved.tickers;
-    poolSource = resolved.poolSource;
-    usedFallbackUltimate = resolved.usedFallbackUltimate;
+    const tickers = resolved.tickers;
+    const poolSource = resolved.poolSource;
+    const usedFallbackUltimate = resolved.usedFallbackUltimate;
+
+    // Lot B (B1/B2) — identité unique et paramètres effectifs figés au lancement. Les étapes
+    // Yahoo et IBKR lisent ces paramètres ; une modification pendant le scan vaut pour le suivant.
+    const session = createScanSession({
+      kind: "auto",
+      params: {
+        expiration: selectedExpirationRef.current,
+        topN: Number(topN) || 0,
+        depthRequested: Number(ibkrAutoMaxTickers) || 0,
+        depth: Math.min(400, Math.max(10, Number(ibkrAutoMaxTickers) || 20)),
+        poolMode: preIbkrPoolMode,
+        poolSource,
+        poolScanLimit,
+        strictWatchlistLimit,
+        researchExpandedLimit,
+        tickerCount: Array.isArray(tickers) ? tickers.length : 0,
+        usedFallbackUltimate,
+        runIbkr: shouldRunAutoIbkr,
+        ibkrClientIdStart: Number(ibkrAutoClientIdStart),
+        // Valeurs brutes figées, relues telles quelles par le bloc plafond IBKR (inchangé).
+        frozenIbkrConfig: {
+          ibkrAutoMaxTickers: ibkrAutoMaxTickers ?? null,
+          ibkrAutoClientIdStart: ibkrAutoClientIdStart ?? null,
+        },
+        autoJournalPop,
+      },
+    });
+    scanId = session.id;
+    const params = session.params;
+    activeScanSessionRef.current = session;
+    const isSessionCurrent = () => activeScanSessionRef.current?.id === scanId;
+    // Lot B (B1) — résultats, rejets et diagnostics IBKR d'une session antérieure retirés.
+    setIbkrDirectResult(null);
+    setIbkrDirectSentTickers([]);
+    setIbkrDirectError("");
+    setPrimaryIbkrSourceInfo(null);
+    setIbkrAutoRankDiagnostics([]);
+    setIbkrAutoTickerSource("");
+    setScanSession({
+      id: scanId,
+      kind: session.kind,
+      startedAt: session.startedAt,
+      params,
+      status: SCAN_DATA_STATUS.RUNNING,
+      statusReason: null,
+      actionable: false,
+      yahooError: null,
+      ibkrError: null,
+      historical: null,
+      verdicts: null,
+      validatedCount: 0,
+      displayedCount: 0,
+    });
+
+    console.log("[SCAN_START]", {
+      scanId,
+      selectedExpiration: params.expiration,
+      topN: params.topN,
+      ibkrAutoMaxTickers: params.depthRequested,
+      watchlistTickersLength: watchlistTickers?.length ?? null,
+    });
+    console.log("[SCAN_DEBUG] watchlistTickers.length", watchlistTickers?.length ?? null);
+    const marketClosed = isUsMarketClosedNow();
+    setClosedMarketCacheFallback(false);
+    setBackendShortlistDevScan(false);
+    setYahooScanCapacity(null);
+    setRefreshStage("Étape 1/2 : Yahoo/yfinance — contexte technique");
 
     if (poolSource === "research_expanded" && resolved.researchExpandedDiagnostics) {
       console.log("[RESEARCH_EXPANDED_POOL]", {
@@ -15685,11 +16253,24 @@ export default function Dashboard() {
       setWatchlistBuildError("");
     }
 
+    // Lot B : entrées du funnel figées au lancement ; compteurs de la session précédente retirés.
+    sessionFunnelInputsRef.current = {
+      sessionId: scanId,
+      inputs: { ...funnelLaunchInputsRef.current, poolSource },
+    };
+    setLastJournalPopCaptured(0);
     setLastScanPoolMeta((prev) => ({
       ...prev,
+      scanSessionId: scanId,
+      yahooSent: null,
+      yahooReturned: null,
+      ibkrTested: null,
+      ibkrRetained: null,
+      ibkrCounters: null,
+      journalPopCaptured: null,
       poolSource,
       preIbkrCount: tickers.length,
-      ibkrAuditDepth: Math.min(400, Math.max(10, Number(ibkrAutoMaxTickers) || 20)),
+      ibkrAuditDepth: params.depth,
       usedFallbackUltimate,
       ibkrAutoLaunched: false,
       ibkrAutoSkipReason: "",
@@ -15718,6 +16299,11 @@ export default function Dashboard() {
           ? buildIbkrAutoNetworkSkipMessage({ poolSource, preIbkrCount: 0, hasCache: false })
           : "",
       }));
+      updateScanSession(scanId, {
+        status: SCAN_DATA_STATUS.INCOMPLETE,
+        statusReason: "no_tickers_to_scan",
+        actionable: false,
+      });
       if (shouldRunAutoIbkr) {
         const skipMsg = buildIbkrAutoNetworkSkipMessage({ poolSource, preIbkrCount: 0, hasCache: false });
         setRefreshStage(skipMsg);
@@ -15725,25 +16311,33 @@ export default function Dashboard() {
       return;
     }
     console.log("[SCAN_DEBUG] tickers_sent_to_scan", tickers.length, "poolSource", poolSource);
-    setYahooSentToScanCount(Math.min(tickers.length, poolScanLimit));
+    setYahooSentToScanCount(Math.min(tickers.length, params.poolScanLimit));
     setYahooScanErrorCount(0);
-    setYahooRequestedTopN(Number(topN) || 0);
+    setYahooRequestedTopN(params.topN);
     setYahooChallengerCount(0);
 
     setLoadingScan(true);
     setScanError("");
 
+    // ── Étape Yahoo ─────────────────────────────────────────────────────────────
+    // Lot B (B5) : ce bloc ne contient que l'étape Yahoo. Une erreur IBKR ne peut plus être
+    // interceptée ici et ne peut plus déclencher le chemin cache ni une seconde analyse IBKR.
+    const lockedExpiration = params.expiration;
+    let yahooFailure = null;
+    let payload = null;
+    let mapped = [];
+    let devFromPayload = false;
     try {
-      const lockedExpiration = selectedExpirationRef.current;
-      const payload = await callScanShortlist({
+      payload = await callScanShortlist({
         expiration: lockedExpiration,
-        topN,
+        topN: params.topN,
         tickers,
-        maxTickers: poolScanLimit,
+        maxTickers: params.poolScanLimit,
         sort: "quality",
       });
 
       if (
+        !isSessionCurrent() ||
         normalizeExpirationYmd(selectedExpirationRef.current) !== normalizeExpirationYmd(lockedExpiration)
       ) {
         console.warn(
@@ -15758,6 +16352,12 @@ export default function Dashboard() {
         console.warn(
           `Ignored stale scan payload: payload expiration ${payload.expiration}, selected expiration ${lockedExpiration}`
         );
+        updateScanSession(scanId, {
+          status: SCAN_DATA_STATUS.YAHOO_FAILED,
+          statusReason: "yahoo_payload_expiration_mismatch",
+          yahooError: `Échéance Yahoo ${payload.expiration} ≠ ${lockedExpiration}`,
+          actionable: false,
+        });
         return;
       }
 
@@ -15766,13 +16366,16 @@ export default function Dashboard() {
         toDashboardCandidate(item, index, lockedExpiration)
       );
       const mappedTagged = applyResearchExpandedFlagsToCandidates(mappedRaw, poolSource);
-      const mapped = tagCandidatesOffMarketNonTradable(mappedTagged, marketClosed);
-      rememberTechnicalCandidates(mapped);
+      mapped = tagCandidatesOffMarketNonTradable(mappedTagged, marketClosed).map((row) => ({
+        ...row,
+        scanSessionId: scanId,
+      }));
+      rememberTechnicalCandidates(mapped, { sessionId: scanId, expiration: lockedExpiration });
 
       setBackendCandidates(mapped);
       setDataSource("backend");
       setPrimaryIbkrSourceInfo(null);
-      const devFromPayload = payload.devScanEnabled === true;
+      devFromPayload = payload.devScanEnabled === true;
       setBackendShortlistDevScan(devFromPayload);
       setScanMeta({
         scanned: payload.scanned ?? tickers.length,
@@ -15785,7 +16388,7 @@ export default function Dashboard() {
         returned: payload.returned ?? mapped.length,
       });
       setYahooScanErrorCount(Array.isArray(payload?.errors) ? payload.errors.length : 0);
-      setYahooRequestedTopN(Number(payload?.requestedTopN ?? topN) || 0);
+      setYahooRequestedTopN(Number(payload?.requestedTopN ?? params.topN) || 0);
       setYahooChallengerCount(Number(payload?.challengerCount ?? 0) || 0);
       setYahooReturnedCandidates(mapped);
       if (payload?.scanTiming && typeof payload.scanTiming === "object") {
@@ -15808,7 +16411,7 @@ export default function Dashboard() {
         preIbkrCount: tickers.length,
         yahooSent: payload.scanned ?? tickers.length,
         yahooReturned: payload.returned ?? mapped.length,
-        ibkrAuditDepth: Math.min(400, Math.max(10, Number(ibkrAutoMaxTickers) || 20)),
+        ibkrAuditDepth: params.depth,
       }));
 
       const yahooTop20 = (payload.shortlist || []).slice(0, 20).map((it) => it.symbol);
@@ -15828,6 +16431,11 @@ export default function Dashboard() {
         setScanError(message);
         setRefreshStage(message);
         setLastScanPoolMeta(prev => ({ ...prev, ibkrAutoLaunched: false, ibkrAutoSkipReason: message }));
+        updateScanSession(scanId, {
+          status: SCAN_DATA_STATUS.INCOMPLETE,
+          statusReason: "yahoo_incomplete",
+          actionable: false,
+        });
         return;
       }
       if (mapped.length > 0) {
@@ -15845,85 +16453,39 @@ export default function Dashboard() {
               yahooDiagnostics: nextYahooDiagnostics,
               shortlist: mapped,
               savedAt: new Date().toISOString(),
+              // Lot B (B4) : identité et pool du scan Yahoo archivé (consultation historique).
+              scanSessionId: scanId,
+              poolSource,
             })
           );
         } catch (_e) {}
       }
-      if (shouldRunAutoIbkr && runAutoIbkrDirectScanRef.current) {
-        const yahooOrdered = mapped
-          .map((c) => String(c?.ticker || "").trim().toUpperCase())
-          .filter(Boolean);
-        if (yahooOrdered.length > 0) {
-          await runAutoIbkrDirectScanRef.current({
-            scanId,
-            scanTimestamp,
-            forceYahooShortlistOnly: true,
-            mode: "yahoo_shortlist",
-            orderedSymbols: yahooOrdered,
-            candidateBySymbol: buildCurrentScanCandidateBySymbol(mapped),
-            expirationYmd: lockedExpiration,
-            yahooMappedLength: mapped.length,
-            poolSource,
-          });
-          setLastScanPoolMeta((prev) => ({
-            ...prev,
-            ibkrAutoLaunched: true,
-            ibkrAutoSkipReason: "",
-          }));
-        } else {
-          const skipMsg = buildIbkrAutoSkipMessage({
-            poolSource,
-            preIbkrCount: tickers.length,
-            fromCache: false,
-          });
-          setScanError(skipMsg);
-          setRefreshStage(skipMsg);
-          setLastScanPoolMeta((prev) => ({
-            ...prev,
-            poolSource,
-            preIbkrCount: tickers.length,
-            yahooSent: payload.scanned ?? tickers.length,
-            yahooReturned: 0,
-            ibkrAutoLaunched: false,
-            ibkrAutoSkipReason: skipMsg,
-          }));
-          console.warn("[IBKR_AUTO_SKIPPED]", {
-            scanId,
-            poolSource,
-            preIbkrCount: tickers.length,
-            reason: "mapped.length === 0 après scan_shortlist",
-            yahooRejectedCount: (payload.rejected || []).length,
-            yahooErrorsCount: (payload.errors || []).length,
-          });
-          setTimeout(() => {
-            setTimeout(() => logScanDisplayResult(scanId, displaySnapshotRef), 0);
-          }, 0);
-        }
-      } else if (!shouldRunAutoIbkr) {
-        void captureWheelJournalSnapshot({
-          candidates: mapped,
-          scanSessionId: scanId,
-          scanTimestamp,
-          source: "yahoo_final",
-        });
-        archiveScanFunnel({ scanSessionId: scanId, scanTimestamp, captureSource: "yahoo_final" });
-        setTimeout(() => {
-          setTimeout(() => logScanDisplayResult(scanId, displaySnapshotRef), 0);
-        }, 0);
-      }
     } catch (e) {
+      yahooFailure = e;
+    }
+
+    if (!isSessionCurrent()) return;
+
+    if (yahooFailure) {
+      // ── Échec Yahoo ───────────────────────────────────────────────────────────
+      const yahooErrorMessage = String(yahooFailure?.message || yahooFailure || "Erreur lors du refresh shortlist");
       const {
         valid: cacheOk,
         cached,
         cachedShortlist,
       } = readLastGoodScanCache(selectedExpirationRef.current);
-      const ibkrExp = selectedExpirationRef.current;
-      /** @type {unknown[]} */
-      let taggedForIbkr = [];
       if (cacheOk && cachedShortlist) {
+        // Lot B (B4) : consultation historique, clairement identifiée, jamais actionnable,
+        // cause de l'échec conservée, aucun lancement IBKR automatique depuis ce cache.
         const tagged = tagCandidatesOffMarketNonTradable(cachedShortlist, marketClosed);
-        taggedForIbkr = tagged;
-        rememberTechnicalCandidates(tagged);
+        const historicalSessionId =
+          cached?.scanSessionId != null ? String(cached.scanSessionId) : `historical:${cached?.savedAt ?? "unknown"}`;
+        rememberTechnicalCandidates(tagged, {
+          sessionId: historicalSessionId,
+          expiration: selectedExpirationRef.current,
+          origin: "historical_cache",
+          capturedAt: cached?.savedAt ?? null,
+        });
         setBackendCandidates(tagged);
         setDataSource("backend");
         setPrimaryIbkrSourceInfo(null);
@@ -15943,7 +16505,7 @@ export default function Dashboard() {
         );
         setYahooSentToScanCount(Number(cached?.scanMeta?.scanned ?? tagged.length) || tagged.length);
         setYahooScanErrorCount(0);
-        setYahooRequestedTopN(Number(topN) || 0);
+        setYahooRequestedTopN(params.topN);
         setYahooChallengerCount(0);
         setYahooReturnedCandidates(tagged);
         setYahooDiagnostics(
@@ -15955,9 +16517,41 @@ export default function Dashboard() {
         );
         setBackendShortlistDevScan(cached?.devScanEnabled === true);
         setClosedMarketCacheFallback(true);
-        setScanError("");
+        const savedAt = typeof cached?.savedAt === "string" && cached.savedAt ? cached.savedAt : null;
+        const savedAtLabel = savedAt ? `${savedAt.replace("T", " ").slice(0, 16)} UTC` : "horodatage inconnu";
+        const historicalMessage =
+          `Échec Yahoo : ${yahooErrorMessage} — affichage du dernier scan Yahoo en cache (${savedAtLabel}), ` +
+          "historique et non actionnable. IBKR auto non lancé.";
+        setScanError(historicalMessage);
+        setIbkrDirectError("");
+        setRefreshStage(`Consultation historique du ${savedAtLabel} — non actionnable, IBKR auto non lancé.`);
+        setLastScanPoolMeta((prev) => ({
+          ...prev,
+          poolSource,
+          preIbkrCount: tickers.length,
+          ibkrAutoLaunched: false,
+          ibkrAutoSkipReason: "Échec Yahoo : cache historique affiché, IBKR auto non lancé.",
+        }));
+        updateScanSession(scanId, {
+          status: SCAN_DATA_STATUS.HISTORICAL,
+          statusReason: "yahoo_failed_cache_displayed",
+          yahooError: yahooErrorMessage,
+          actionable: false,
+          historical: {
+            savedAt,
+            poolSource: cached?.poolSource ?? null,
+            scanSessionId: cached?.scanSessionId ?? null,
+            rowCount: tagged.length,
+          },
+        });
+        console.warn("[IBKR_AUTO_SKIPPED]", {
+          scanId,
+          poolSource,
+          preIbkrCount: tickers.length,
+          reason: "échec Yahoo — cache historique affiché, aucun IBKR auto depuis le cache",
+        });
       } else {
-        setScanError(String(e?.message || e || "Erreur lors du refresh shortlist"));
+        setScanError(yahooErrorMessage);
         setBackendCandidates(null);
         setDataSource("snapshot");
         setPrimaryIbkrSourceInfo(null);
@@ -15971,9 +16565,9 @@ export default function Dashboard() {
           kept: 0,
           returned: 0,
         });
-        setYahooSentToScanCount(Math.min(tickers.length, poolScanLimit));
+        setYahooSentToScanCount(Math.min(tickers.length, params.poolScanLimit));
         setYahooScanErrorCount(1);
-        setYahooRequestedTopN(Number(topN) || 0);
+        setYahooRequestedTopN(params.topN);
         setYahooChallengerCount(0);
         setYahooReturnedCandidates([]);
         setYahooDiagnostics(
@@ -15986,52 +16580,13 @@ export default function Dashboard() {
         setYahooRejectedBySymbol({});
         setYahooErrorsBySymbol({});
         setClosedMarketCacheFallback(false);
-      }
-      if (shouldRunAutoIbkr && runAutoIbkrDirectScanRef.current) {
-        if (cacheOk && cachedShortlist) {
-          const yahooOrdered = taggedForIbkr
-            .map((c) => String(c?.ticker || "").trim().toUpperCase())
-            .filter(Boolean);
-          if (yahooOrdered.length > 0) {
-            await runAutoIbkrDirectScanRef.current({
-              scanId,
-              scanTimestamp,
-              forceYahooShortlistOnly: true,
-              mode: "yahoo_shortlist",
-              orderedSymbols: yahooOrdered,
-              candidateBySymbol: buildCurrentScanCandidateBySymbol(taggedForIbkr),
-              expirationYmd: ibkrExp,
-              yahooMappedLength: taggedForIbkr.length,
-            });
-            setLastScanPoolMeta((prev) => ({
-              ...prev,
-              ibkrAutoLaunched: true,
-              ibkrAutoSkipReason: "",
-            }));
-          } else {
-            const skipMsg = buildIbkrAutoSkipMessage({
-              poolSource,
-              preIbkrCount: tickers.length,
-              fromCache: true,
-            });
-            setScanError(skipMsg);
-            setRefreshStage(skipMsg);
-            setLastScanPoolMeta((prev) => ({
-              ...prev,
-              ibkrAutoLaunched: false,
-              ibkrAutoSkipReason: skipMsg,
-            }));
-            console.warn("[IBKR_AUTO_SKIPPED]", {
-              scanId,
-              poolSource,
-              preIbkrCount: tickers.length,
-              reason: "cache taggedForIbkr vide — pas de fallback watchlist",
-            });
-            setTimeout(() => {
-              setTimeout(() => logScanDisplayResult(scanId, displaySnapshotRef), 0);
-            }, 0);
-          }
-        } else {
+        updateScanSession(scanId, {
+          status: SCAN_DATA_STATUS.YAHOO_FAILED,
+          statusReason: "yahoo_request_failed",
+          yahooError: yahooErrorMessage,
+          actionable: false,
+        });
+        if (shouldRunAutoIbkr) {
           const skipMsg = buildIbkrAutoNetworkSkipMessage({
             poolSource,
             preIbkrCount: tickers.length,
@@ -16054,29 +16609,137 @@ export default function Dashboard() {
             preIbkrCount: tickers.length,
             reason: "erreur refresh sans cache Yahoo valide",
           });
-          setTimeout(() => {
-            setTimeout(() => logScanDisplayResult(scanId, displaySnapshotRef), 0);
-          }, 0);
         }
       }
-    } finally {
-      if (!shouldRunAutoIbkr) {
-        setRefreshStage("Terminé : Shortlist Yahoo/fallback disponible");
+      setTimeout(() => {
+        setTimeout(() => logScanDisplayResult(scanId, displaySnapshotRef), 0);
+      }, 0);
+      return;
+    }
+
+    // ── Étape IBKR (indépendante de l'étape Yahoo) ──────────────────────────────
+    if (shouldRunAutoIbkr) {
+      const yahooOrdered = mapped
+        .map((c) => String(c?.ticker || "").trim().toUpperCase())
+        .filter(Boolean);
+      if (yahooOrdered.length > 0 && runAutoIbkrDirectScanRef.current) {
+        let outcome = null;
+        try {
+          outcome = await runAutoIbkrDirectScanRef.current({
+            scanId,
+            sessionId: scanId,
+            scanTimestamp,
+            forceYahooShortlistOnly: true,
+            mode: "yahoo_shortlist",
+            orderedSymbols: yahooOrdered,
+            candidateBySymbol: buildCurrentScanCandidateBySymbol(mapped),
+            technicalContext: technicalCandidatesRef.current,
+            expirationYmd: lockedExpiration,
+            yahooMappedLength: mapped.length,
+            poolSource,
+            frozenIbkrConfig: params.frozenIbkrConfig,
+            captureMode: params.autoJournalPop,
+          });
+        } catch (ibkrStageError) {
+          const message = String(ibkrStageError?.message || ibkrStageError || "IBKR Direct Scan indisponible");
+          console.warn("[IBKR_AUTO_STAGE_ERROR]", { scanId, error: message });
+          outcome = { launched: true, status: SCAN_DATA_STATUS.IBKR_FAILED, reason: "ibkr_stage_exception", error: message };
+          if (isSessionCurrent()) {
+            setIbkrDirectError(message);
+            setRefreshStage("IBKR Direct Scan indisponible. Lignes Yahoo consultables, non actionnables.");
+            updateScanSession(scanId, {
+              status: SCAN_DATA_STATUS.IBKR_FAILED,
+              statusReason: "ibkr_stage_exception",
+              ibkrError: message,
+              actionable: false,
+            });
+          }
+        }
+        if (isSessionCurrent()) {
+          // Lot B (B5) : indicateur de lancement = opération réellement effectuée.
+          setLastScanPoolMeta((prev) => ({
+            ...prev,
+            ibkrAutoLaunched: outcome?.launched === true,
+            ibkrAutoSkipReason: outcome?.launched === true ? "" : String(outcome?.reason || "ibkr_not_launched"),
+          }));
+          if (outcome && outcome.launched !== true) {
+            updateScanSession(scanId, {
+              status: outcome.status ?? SCAN_DATA_STATUS.INCOMPLETE,
+              statusReason: outcome.reason ?? "ibkr_not_launched",
+              actionable: false,
+            });
+          }
+        }
+      } else {
+        const skipMsg = buildIbkrAutoSkipMessage({
+          poolSource,
+          preIbkrCount: tickers.length,
+          fromCache: false,
+        });
+        setScanError(skipMsg);
+        setRefreshStage(skipMsg);
+        setLastScanPoolMeta((prev) => ({
+          ...prev,
+          poolSource,
+          preIbkrCount: tickers.length,
+          yahooSent: payload?.scanned ?? tickers.length,
+          yahooReturned: 0,
+          ibkrAutoLaunched: false,
+          ibkrAutoSkipReason: skipMsg,
+        }));
+        updateScanSession(scanId, {
+          status: SCAN_DATA_STATUS.INCOMPLETE,
+          statusReason: "yahoo_returned_no_candidate",
+          actionable: false,
+        });
+        console.warn("[IBKR_AUTO_SKIPPED]", {
+          scanId,
+          poolSource,
+          preIbkrCount: tickers.length,
+          reason: "mapped.length === 0 après scan_shortlist",
+          yahooRejectedCount: (payload?.rejected || []).length,
+          yahooErrorsCount: (payload?.errors || []).length,
+        });
+        setTimeout(() => {
+          setTimeout(() => logScanDisplayResult(scanId, displaySnapshotRef), 0);
+        }, 0);
       }
-      setLoadingScan(false);
+    } else {
+      // Yahoo seul (IBKR non exécuté) : scan incomplet, non validé, non actionnable.
+      // Lot B (B3/B8) : aucune capture Journal POP ; l'archive porte le statut réel.
+      updateScanSession(scanId, {
+        status: SCAN_DATA_STATUS.INCOMPLETE,
+        statusReason: "ibkr_not_run",
+        actionable: false,
+      });
+      console.log("[AUTO_JOURNAL_SKIP]", { reason: "yahoo_only_not_validated", scanSessionId: scanId, source: "yahoo_final" });
+      archiveScanFunnel({
+        scanSessionId: scanId,
+        scanTimestamp,
+        captureSource: "yahoo_final",
+        integrity: {
+          sessionKind: "auto",
+          status: SCAN_DATA_STATUS.INCOMPLETE,
+          statusReason: "ibkr_not_run",
+          verdicts: null,
+          validatedDisplayedCount: 0,
+          displayedCount: mapped.length,
+        },
+        sourceOverrides: { poolSource },
+      });
+      setRefreshStage("Terminé : shortlist Yahoo seule — non validée IBKR, non actionnable.");
+      setTimeout(() => {
+        setTimeout(() => logScanDisplayResult(scanId, displaySnapshotRef), 0);
+      }, 0);
     }
     } finally {
+      setLoadingScan(false);
       isRefreshingRef.current = false;
     }
-  }, [watchlistTickers, preIbkrPoolMode, researchExpandedPool, researchExpandedLimit, poolScanLimit, selectedExpiration, topN, autoIbkrDirectScan, ibkrAutoMaxTickers, rememberTechnicalCandidates, displaySnapshotRef, captureWheelJournalSnapshot]);
+  }, [watchlistTickers, preIbkrPoolMode, researchExpandedPool, researchExpandedLimit, poolScanLimit, strictWatchlistLimit, selectedExpiration, topN, autoIbkrDirectScan, ibkrAutoMaxTickers, ibkrAutoClientIdStart, autoJournalPop, rememberTechnicalCandidates, displaySnapshotRef, updateScanSession, archiveScanFunnel]);
 
-  useEffect(() => {
-    rememberTechnicalCandidates(activeCandidates);
-  }, [activeCandidates, rememberTechnicalCandidates]);
-
-  useEffect(() => {
-    rememberTechnicalCandidates(mergedIbkrYahooCandidates);
-  }, [mergedIbkrYahooCandidates, rememberTechnicalCandidates]);
+  // Lot B : la table technique est enregistrée par session à la réception Yahoo ; plus de
+  // mémorisation à chaque rendu (qui mélangeait sessions et lignes déjà fusionnées IBKR).
 
   const handleReloadResearchExpandedPool = useCallback(async () => {
     setResearchExpandedPoolSource("loading");
@@ -16161,21 +16824,32 @@ export default function Dashboard() {
       return;
     }
 
+    // Lot B : la réponse n'est appliquée que si elle répond à la requête courante, pour
+    // l'échéance encore sélectionnée ; elle porte l'échéance soumise.
+    const requestSeq = ++ibkrBatchRequestSeqRef.current;
+    const submittedExpiration = ibkrBatchExpirationInfo.usedExpiration || selectedExpiration;
+    const isCurrentRequest = () =>
+      ibkrBatchRequestSeqRef.current === requestSeq &&
+      normalizeExpirationYmd(selectedExpirationRef.current) === normalizeExpirationYmd(submittedExpiration);
     setIbkrBatchLoading(true);
     setIbkrBatchError("");
     setIbkrBatchResult(null);
     try {
       const payload = await callIbkrShadowBatch({
         tickers: ibkrBatchTickersForSend,
-        expiration: ibkrBatchExpirationInfo.usedExpiration || selectedExpiration,
+        expiration: submittedExpiration,
         ibkrExpiration: ibkrBatchExpirationInfo.ibkrExpiration || ymdToIbkr(selectedExpiration),
         clientIdStart: ibkrBatchClientIdStart,
       });
-      setIbkrBatchResult(payload);
+      if (!isCurrentRequest()) {
+        console.warn("[IBKR_SHADOW_BATCH_STALE]", { submittedExpiration, current: selectedExpirationRef.current });
+        return;
+      }
+      setIbkrBatchResult(payload && typeof payload === "object" ? { ...payload, submittedExpiration } : payload);
     } catch (err) {
-      setIbkrBatchError(String(err?.message || err || "IBKR Shadow batch indisponible"));
+      if (isCurrentRequest()) setIbkrBatchError(String(err?.message || err || "IBKR Shadow batch indisponible"));
     } finally {
-      setIbkrBatchLoading(false);
+      if (ibkrBatchRequestSeqRef.current === requestSeq) setIbkrBatchLoading(false);
     }
   }, [
     ibkrBatchTickers,
@@ -16184,6 +16858,204 @@ export default function Dashboard() {
     selectedExpiration,
     ibkrBatchClientIdStart,
   ]);
+
+  /**
+   * Lot B — validation IBKR manuelle (panneau conservé). Session propre (manual / manual_test),
+   * indépendante de la session automatique : refusée pendant un scan automatique, et adoptée
+   * comme session affichée seulement si la réponse IBKR est exploitable. Un échec manuel ne
+   * modifie ni les résultats ni le statut de la session affichée.
+   */
+  const runManualIbkrValidation = useCallback(
+    async ({ kind, tickersToSend, request, captureSource = null }) => {
+      if (isRefreshingRef.current) {
+        setIbkrDirectError("Scan automatique en cours — validation IBKR manuelle indisponible jusqu'à sa fin.");
+        return;
+      }
+      if (manualIbkrSessionRef.current) {
+        console.log("[IBKR_MANUAL_GUARD] manual IBKR validation already in progress");
+        return;
+      }
+      const expLocked = selectedExpirationRef.current;
+      const session = createScanSession({
+        kind,
+        params: { expiration: expLocked, tickers: tickersToSend, ...request },
+      });
+      manualIbkrSessionRef.current = session;
+      const isManualCurrent = () => manualIbkrSessionRef.current?.id === session.id;
+      const scanSessionId = session.id;
+      const scanTimestamp = session.startedAt;
+      const sourceSnapshot = { sources: scanFunnelArchiveSourcesRef.current, launch: funnelLaunchInputsRef.current, expiration: expLocked };
+      const technicalContext = technicalCandidatesRef.current;
+      const makeResult = (payload, verdicts) => ({
+        ...sanitizeIbkrPayloadForVerdicts(payload, new Set(verdicts.transmitted), verdicts),
+        scanSessionId,
+        integrity: {
+          scanSessionId,
+          sessionKind: kind,
+          verdicts: summarizeIbkrVerdicts(verdicts),
+          bySymbol: verdicts.bySymbol,
+          retainedSymbols: [...verdicts.retainedSymbols],
+        },
+      });
+      const archiveTerminal = (result, verdicts, outcome, applied = []) => {
+        archiveIbkrTerminalSession({
+          scanSessionId, scanTimestamp, captureSource, kind, result, verdicts, outcome, applied,
+          technicalContext, sourceSnapshot,
+        });
+      };
+      setIbkrDirectLoading(true);
+      setIbkrDirectError("");
+      try {
+        let payload;
+        try {
+          payload = await callIbkrDirectScan({
+            tickers: tickersToSend,
+            expiration: ymdToIbkr(expLocked),
+            ...request,
+          });
+        } catch (err) {
+          if (isManualCurrent() && normalizeExpirationYmd(selectedExpirationRef.current) === normalizeExpirationYmd(expLocked)) {
+            const verdicts = classifyIbkrVerdicts({
+              batches: [{ symbols: tickersToSend, error: err }], expectedExpiration: expLocked,
+            });
+            const outcome = resolveIbkrSessionOutcome({ verdicts });
+            archiveTerminal(makeResult({ ok: false }, verdicts), verdicts, outcome);
+            setIbkrDirectError(String(err?.message || err || "IBKR Direct Scan indisponible"));
+          }
+          return;
+        }
+        if (
+          !isManualCurrent() ||
+          normalizeExpirationYmd(selectedExpirationRef.current) !== normalizeExpirationYmd(expLocked)
+        ) {
+          console.warn(
+            "Ignored stale scan payload: IBKR Direct manual received after expiration changed during request",
+            { lockedExpiration: expLocked, current: selectedExpirationRef.current, scanSessionId }
+          );
+          return;
+        }
+        console.log(kind === "manual_test" ? "[IBKR_TEST_RESULT]" : "[IBKR_MANUAL_RESULT]", {
+          ok: payload?.ok,
+          scanned: payload?.scanned,
+          kept: payload?.kept,
+          shortlistLen: payload?.shortlist?.length,
+          rejectedLen: payload?.rejected?.length,
+          errorsLen: payload?.errors?.length,
+          tickersSent: tickersToSend,
+        });
+        const verdicts = classifyIbkrVerdicts({
+          batches: [{ symbols: tickersToSend, payload }],
+          expectedExpiration: expLocked,
+        });
+        const sanitized = makeResult(payload, verdicts);
+        const verdictSummary = sanitized.integrity.verdicts;
+        console.log("[IBKR_VERDICT_PARTITION]", { scanSessionId, kind, ...verdictSummary });
+        // Lot B : même dérivation du statut que le chemin automatique (causes de lot d'abord).
+        const transportOutcome = resolveIbkrSessionOutcome({ verdicts, appliedRows: [] });
+        if (
+          payload?.ok !== true || !ibkrPayloadExpirationMatchesSelected(payload, expLocked) ||
+          transportOutcome.status === SCAN_DATA_STATUS.IBKR_FAILED ||
+          (isIbkrDirectScanSuspiciousEmpty(sanitized) && verdicts.counters.verdictObserved === 0)
+        ) {
+          setIbkrDirectError(
+            transportOutcome.reason === "ibkr_empty_response"
+              ? IBKR_TWS_EMPTY_MESSAGE
+              : `IBKR manuel : aucun verdict exploitable (${transportOutcome.reason}).`
+          );
+          archiveTerminal(sanitized, verdicts, transportOutcome);
+          return;
+        }
+
+        // Adoption : la session manuelle devient la session affichée.
+        activeScanSessionRef.current = session;
+        setIbkrDirectSentTickers(tickersToSend);
+        setIbkrDirectResult(sanitized);
+        // Lot B : compteurs de la session manuelle (jamais ceux de la session précédente).
+        setLastJournalPopCaptured(0);
+        setLastScanPoolMeta((prev) => ({
+          ...prev,
+          scanSessionId,
+          ibkrTested: verdicts.transmittedCount,
+          ibkrRetained: verdicts.counts.confirmedRetained,
+          ibkrCounters: { ...verdicts.counters },
+          journalPopCaptured: null,
+        }));
+        setScanSession({
+          id: scanSessionId,
+          kind,
+          startedAt: session.startedAt,
+          params: session.params,
+          status: SCAN_DATA_STATUS.RUNNING,
+          statusReason: null,
+          actionable: false,
+          yahooError: null,
+          ibkrError: null,
+          historical: null,
+          verdicts: verdictSummary,
+          validatedCount: 0,
+          displayedCount: 0,
+        });
+        const applied = applyIbkrDirectShortlistToPrimary(sanitized, {
+          sessionId: scanSessionId,
+          expirationYmd: expLocked,
+          technicalContext,
+          retainedSymbols: verdicts.retainedSymbols,
+        });
+        if (!applied) {
+          const outcome = transportOutcome.reason === "no_validated_contract"
+            ? { ...transportOutcome, reason: "ibkr_result_not_applied" }
+            : transportOutcome;
+          setIbkrDirectError(outcome.status === SCAN_DATA_STATUS.VALIDATED ? "" : buildIbkrZeroKeptUserMessage(sanitized));
+          updateScanSession(scanSessionId, {
+            status: outcome.status,
+            statusReason: outcome.reason,
+            actionable: false,
+            indicative: false,
+            validatedCount: 0,
+            displayedCount: 0,
+            transportComplete: outcome.transportComplete,
+            financialComplete: outcome.financialComplete,
+          });
+          archiveTerminal(sanitized, verdicts, outcome);
+          return;
+        }
+        const outcome = resolveIbkrSessionOutcome({ verdicts, appliedRows: applied });
+        const finalStatus = outcome.status;
+        const finalReason = outcome.reason;
+        updateScanSession(scanSessionId, {
+          status: finalStatus,
+          statusReason: finalReason,
+          actionable: outcome.actionable,
+          indicative: outcome.indicative === true,
+          validatedCount: outcome.validatedCount,
+          displayedCount: applied.length,
+          transportComplete: outcome.transportComplete,
+          financialComplete: outcome.financialComplete,
+        });
+        setIbkrDirectError("");
+        if (captureSource) {
+          if (finalStatus === SCAN_DATA_STATUS.VALIDATED && outcome.actionable) {
+            void captureWheelJournalSnapshot({
+              candidates: applied,
+              scanSessionId,
+              scanTimestamp,
+              source: captureSource,
+              rejectedSymbols: (sanitized?.rejected || []).map((row) => row?.symbol),
+              sessionStatus: finalStatus,
+            });
+          } else {
+            console.log("[AUTO_JOURNAL_SKIP]", { reason: "scan_not_validated", scanSessionId, status: finalStatus, statusReason: finalReason });
+          }
+          archiveTerminal(sanitized, verdicts, outcome, applied);
+        }
+      } finally {
+        if (manualIbkrSessionRef.current?.id === session.id) manualIbkrSessionRef.current = null;
+        setIbkrDirectLoading(false);
+        setIbkrMemoryRefreshKey((v) => v + 1);
+      }
+    },
+    [applyIbkrDirectShortlistToPrimary, captureWheelJournalSnapshot, archiveIbkrTerminalSession, updateScanSession]
+  );
 
   const handleIbkrDirectScan = useCallback(async () => {
     const tickersToSend = ibkrDirectTickersForSend;
@@ -16195,169 +17067,42 @@ export default function Dashboard() {
       source: ibkrManualSendSource,
       tickers: tickersToSend,
     });
-
-    setIbkrDirectLoading(true);
-    setIbkrDirectError("");
-    setIbkrDirectSentTickers(tickersToSend);
-    try {
-      const scanSessionId = formatScanSessionId(new Date());
-      const scanTimestamp = new Date().toISOString();
-      const expLocked = selectedExpirationRef.current;
-      const payload = await callIbkrDirectScan({
-        tickers: tickersToSend,
-        expiration: ymdToIbkr(expLocked),
+    await runManualIbkrValidation({
+      kind: "manual",
+      tickersToSend,
+      request: {
         clientIdStart: ibkrDirectClientIdStart,
         maxTickers: ibkrDirectMaxTickers,
         topN: ibkrDirectTopN,
         auditDepth: ibkrDirectMaxTickers,
-      });
-      if (
-        normalizeExpirationYmd(selectedExpirationRef.current) !== normalizeExpirationYmd(expLocked)
-      ) {
-        console.warn(
-          "Ignored stale scan payload: IBKR Direct manual received after expiration changed during request",
-          { lockedExpiration: expLocked, current: selectedExpirationRef.current }
-        );
-        return;
-      }
-      if (!ibkrPayloadExpirationMatchesSelected(payload, expLocked)) {
-        console.warn(
-          "Ignored stale scan payload: IBKR manual payload expiration mismatch vs selection",
-          {
-            payloadExpiration: payload?.expiration,
-            lockedExpiration: expLocked,
-            normalizedPayload: normalizeExpirationYmd(payload?.expiration),
-            normalizedLocked: normalizeExpirationYmd(expLocked),
-          }
-        );
-        return;
-      }
-      console.log("[IBKR_MANUAL_RESULT]", {
-        ok: payload?.ok,
-        scanned: payload?.scanned,
-        kept: payload?.kept,
-        shortlistLen: payload?.shortlist?.length,
-        rejectedLen: payload?.rejected?.length,
-        errorsLen: payload?.errors?.length,
-        tickersSent: tickersToSend,
-      });
-      setIbkrDirectResult(payload);
-      if (isIbkrDirectScanSuspiciousEmpty(payload)) {
-        setIbkrDirectError(IBKR_TWS_EMPTY_MESSAGE);
-      } else {
-        const applied = applyIbkrDirectShortlistToPrimary(payload);
-        if (!applied) {
-          const slen = Array.isArray(payload?.shortlist) ? payload.shortlist.length : 0;
-          if (slen === 0) {
-            setIbkrDirectError(buildIbkrZeroKeptUserMessage(payload));
-          } else {
-            setIbkrDirectError(
-              "IBKR : réponse non appliquée (données incohérentes ou expiration). Shortlist actuelle conservée."
-            );
-          }
-        } else {
-          void captureWheelJournalSnapshot({
-            candidates: applied,
-            scanSessionId,
-            scanTimestamp,
-            source: "ibkr_manual_final",
-          });
-          archiveScanFunnel({
-            scanSessionId,
-            scanTimestamp,
-            captureSource: "ibkr_manual_final",
-            sourceOverrides: {
-              ibkrDirectResult: payload,
-              ibkrDirectSentTickers: tickersToSend,
-              displayedSymbols: applied.map((c) =>
-                String(c?.ticker || c?.symbol || "").trim().toUpperCase()
-              ).filter(Boolean),
-            },
-          });
-          setIbkrDirectError("");
-        }
-      }
-    } catch (err) {
-      setIbkrDirectError(String(err?.message || err || "IBKR Direct Scan indisponible"));
-    } finally {
-      setIbkrDirectLoading(false);
-      setIbkrMemoryRefreshKey((v) => v + 1);
-    }
+      },
+      captureSource: "ibkr_manual_final",
+    });
   }, [
     ibkrDirectTickersForSend,
     ibkrManualSendSource,
-    selectedExpiration,
     ibkrDirectClientIdStart,
     ibkrDirectMaxTickers,
     ibkrDirectTopN,
-    applyIbkrDirectShortlistToPrimary,
-    captureWheelJournalSnapshot,
+    runManualIbkrValidation,
   ]);
 
   const handleIbkrDirectTestScan = useCallback(async () => {
     const tickersToSend = ["TQQQ", "AFRM", "SOXL"];
     setIbkrDirectMaxTickers(3);
     setIbkrDirectTopN(3);
-    const expLocked = selectedExpirationRef.current;
-    setIbkrDirectLoading(true);
-    setIbkrDirectError("");
-    setIbkrDirectSentTickers(tickersToSend);
-    try {
-      const payload = await callIbkrDirectScan({
-        tickers: tickersToSend,
-        expiration: ymdToIbkr(expLocked),
+    await runManualIbkrValidation({
+      kind: "manual_test",
+      tickersToSend,
+      request: {
         clientIdStart: ibkrDirectClientIdStart,
         maxTickers: 3,
         topN: 3,
         auditDepth: 10,
-      });
-      if (
-        normalizeExpirationYmd(selectedExpirationRef.current) !== normalizeExpirationYmd(expLocked)
-      ) {
-        console.warn(
-          "Ignored stale scan payload: IBKR test scan vs changed expiration",
-          { lockedExpiration: expLocked, current: selectedExpirationRef.current }
-        );
-        return;
-      }
-      if (!ibkrPayloadExpirationMatchesSelected(payload, expLocked)) {
-        console.warn("Ignored stale scan payload: IBKR test payload expiration mismatch", {
-          payloadExpiration: payload?.expiration,
-          lockedExpiration: expLocked,
-        });
-        return;
-      }
-      console.log("[IBKR_TEST_RESULT]", {
-        ok: payload?.ok,
-        kept: payload?.kept,
-        shortlistLen: payload?.shortlist?.length,
-        tickersSent: tickersToSend,
-      });
-      setIbkrDirectResult(payload);
-      if (isIbkrDirectScanSuspiciousEmpty(payload)) {
-        setIbkrDirectError(IBKR_TWS_EMPTY_MESSAGE);
-      } else {
-        const applied = applyIbkrDirectShortlistToPrimary(payload);
-        if (!applied) {
-          const slen = Array.isArray(payload?.shortlist) ? payload.shortlist.length : 0;
-          if (slen === 0) {
-            setIbkrDirectError(buildIbkrZeroKeptUserMessage(payload));
-          } else {
-            setIbkrDirectError(
-              "IBKR : réponse non appliquée (données incohérentes ou expiration). Shortlist actuelle conservée."
-            );
-          }
-        } else {
-          setIbkrDirectError("");
-        }
-      }
-    } catch (err) {
-      setIbkrDirectError(String(err?.message || err || "IBKR Direct Scan indisponible"));
-    } finally {
-      setIbkrDirectLoading(false);
-      setIbkrMemoryRefreshKey((v) => v + 1);
-    }
-  }, [selectedExpiration, ibkrDirectClientIdStart, applyIbkrDirectShortlistToPrimary]);
+      },
+      captureSource: null,
+    });
+  }, [ibkrDirectClientIdStart, runManualIbkrValidation]);
 
   // Page "Analyse titre" : recherche le symbole dans les données déjà chargées.
   // Aucun appel API — uniquement les collections déjà en mémoire. Priorité :
@@ -16857,15 +17602,29 @@ export default function Dashboard() {
                     </div>
                   </div>
                   <div>
-                    <span className="text-slate-500">IBKR testés</span>
-                    <div className="font-semibold text-slate-100">
-                      {lastScanPoolMeta.ibkrTested || ibkrTestedCount}
+                    <span className="text-slate-500">IBKR transmis (tentés)</span>
+                    <div className="font-semibold text-slate-100" data-testid="ibkr-counter-attempted">
+                      {sessionPoolMeta.ibkrTested ?? "—"}
                     </div>
                   </div>
                   <div>
-                    <span className="text-slate-500">IBKR retenus</span>
-                    <div className="font-semibold text-slate-100">
-                      {lastScanPoolMeta.ibkrRetained || ibkrKeptCount}
+                    <span className="text-slate-500">Réception attestée · verdict observé · analysés (démontré)</span>
+                    <div className="font-semibold text-slate-100" data-testid="ibkr-counter-observed">
+                      {sessionPoolMeta.ibkrCounters
+                        ? `${sessionPoolMeta.ibkrCounters.receptionAttested} · ${sessionPoolMeta.ibkrCounters.verdictObserved} · ${sessionPoolMeta.ibkrCounters.analyzed}`
+                        : "—"}
+                    </div>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">IBKR retenus (transport)</span>
+                    <div className="font-semibold text-slate-100" data-testid="ibkr-counter-retained">
+                      {sessionPoolMeta.ibkrRetained ?? "—"}
+                    </div>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">IBKR admissibles (financier)</span>
+                    <div className="font-semibold text-slate-100" data-testid="ibkr-counter-admissible">
+                      {scanSession && scanSession.status !== SCAN_DATA_STATUS.RUNNING ? scanSession.validatedCount ?? 0 : "—"}
                     </div>
                   </div>
                   <div>
@@ -16893,7 +17652,7 @@ export default function Dashboard() {
                   lastScanPoolMeta.yahooReturned || yahooReturnedCount || 0
                 ) ? (
                   <p className="mt-2 text-slate-400">
-                    IBKR testés &lt; Audit Depth : Yahoo a renvoyé{" "}
+                    Tentatives IBKR &lt; Audit Depth : Yahoo a renvoyé{" "}
                     {lastScanPoolMeta.yahooReturned || yahooReturnedCount || 0} candidats (plafond réel = min(Yahoo
                     retournés, Audit Depth)).
                   </p>
@@ -16909,11 +17668,11 @@ export default function Dashboard() {
               <Metric label="Yahoo retenus" value={String(yahooScanMeta.kept || 0)} />
               <Metric label="Yahoo retournés" value={String(yahooReturnedCount)} />
               <Metric label="Objectif cartes finales" value={String(ibkrFinalTarget)} />
-              <Metric label="IBKR testés" value={String(ibkrTestedCount)} />
+              <Metric label="Tentatives IBKR" value={String(ibkrTestedCount)} />
               <Metric label="Envoyés à IBKR" value={String(ibkrSentCount)} />
               <Metric label="Retenus IBKR total" value={String(ibkrTotalKeptCollected)} />
               <Metric
-                label="Admissibles panneau crème"
+                label="Lignes visibles panneau Crème"
                 value={String(
                   filtered.length -
                   filtered.filter(it => {
@@ -16923,9 +17682,9 @@ export default function Dashboard() {
                 )}
               />
               <Metric label="Retenus non affichés après tri" value={String(ibkrRetainedNotDisplayed)} tone={ibkrRetainedNotDisplayed > 0 ? "warn" : "default"} />
-              <Metric label="Rejetés IBKR" value={String(ibkrRejectedCount)} />
-              <Metric label="Rejetés remplacés" value={String(ibkrRejectedReplaced)} tone={ibkrRejectedReplaced ? "warn" : "default"} />
-              <Metric label="Non testés IBKR" value={String(ibkrNonTestedCount)} />
+              <Metric label="Rejets financiers IBKR" value={String(ibkrRejectedCount)} />
+              <Metric label="Tentatives sans retenu" value={String(ibkrRejectedReplaced)} tone={ibkrRejectedReplaced ? "warn" : "default"} />
+              <Metric label="Non transmis IBKR" value={String(ibkrNonTestedCount)} />
               <Metric
                 label="Non envoyés à IBKR"
                 value={String(Math.max(0, yahooReturnedCount - ibkrSentCount))}
@@ -16945,9 +17704,9 @@ export default function Dashboard() {
                 </p>
                 <div className="mt-3 grid grid-cols-2 gap-3 md:grid-cols-4">
                   <Metric label="Yahoo Returned" value={String(ibkrTraceYahooReturnedForFunnel)} />
-                  <Metric label="IBKR Sent / Tested" value={String(ibkrTestedCount)} />
+                  <Metric label="Tentatives IBKR" value={String(ibkrTestedCount)} />
                   <Metric label="IBKR Retained" value={String(ibkrTotalKeptCollected)} tone="good" />
-                  <Metric label="IBKR Rejected" value={String(ibkrRejectedCount)} tone={ibkrRejectedCount ? "warn" : "default"} />
+                  <Metric label="Rejets financiers IBKR" value={String(ibkrRejectedCount)} tone={ibkrRejectedCount ? "warn" : "default"} />
                   <Metric label="IBKR Non Tested" value={String(ibkrNonTestedCount)} />
                   <Metric label="Fusion IBKR (batches)" value={String(ibkrDirectResult.progressiveIbkrBatchCount ?? "—")} />
                 </div>
@@ -17239,7 +17998,7 @@ export default function Dashboard() {
           <div className="mb-6 rounded-2xl border border-slate-700 bg-slate-900 p-4 text-sm text-slate-300 shadow-sm">
             <details>
               <summary className="cursor-pointer font-semibold text-slate-100">
-                Rangs Yahoo — testés IBKR : {ibkrTestedCount} / {yahooReturnedCount}
+                Rangs Yahoo — tentatives IBKR : {ibkrTestedCount} / {yahooReturnedCount}
               </summary>
             <p className="mt-1 text-xs text-slate-500">
               Source :{" "}
@@ -17643,6 +18402,9 @@ export default function Dashboard() {
 
             {ibkrBatchResult?.ok === true && (
               <div className="space-y-4">
+                <p className="text-xs text-slate-400" data-testid="ibkr-batch-submitted-expiration">
+                  Échéance soumise : {ibkrBatchResult?.submittedExpiration ?? "inconnue"}
+                </p>
                 <div className="grid gap-3 md:grid-cols-4">
                   <Metric label="Total" value={String(ibkrBatchResult?.total ?? "—")} strong />
                   <Metric label="Complétés" value={String(ibkrBatchResult?.completed ?? "—")} />
@@ -18149,10 +18911,10 @@ export default function Dashboard() {
             })()}
             {dataSource === "ibkr_direct" || dataSource === "backend" ? (
               <span
-                title={`${scanMeta.kept} retenus IBKR sur ${scanMeta.scanned} scannés`}
+                title={sourceScanSummary}
                 className="inline-flex items-center rounded-full border border-[rgba(110,150,190,0.20)] bg-[#0d2034] px-1.5 py-0.5 font-medium text-[#22e36f]"
               >
-                {scanMeta.kept}/{scanMeta.scanned} IBKR
+                {sourceScanSummary}
               </span>
             ) : null}
             {yahooScanCapacity && (
@@ -18213,6 +18975,64 @@ export default function Dashboard() {
           </div>
         )}
 
+        {scanSession ? (() => {
+          // Lot B : statut interne réel des données affichées (pas un mode utilisateur).
+          const status = scanSession.status;
+          const indicativeNow = indicativeComboCandidateRows.length > 0 && actionableComboCandidateRows.length === 0;
+          const validated = status === SCAN_DATA_STATUS.VALIDATED && scanSession.actionable === true && !indicativeNow;
+          const tone = validated
+            ? "border-emerald-800 bg-emerald-950/30 text-emerald-200"
+            : status === SCAN_DATA_STATUS.RUNNING
+              ? "border-slate-700 bg-slate-900 text-slate-300"
+              : "border-amber-800 bg-amber-950/30 text-amber-200";
+          const segments = [];
+          if (indicativeNow) segments.push(closedMarketIndicativeWarning(scanSession));
+          segments.push(formatScanDataStatusLabel(status));
+          if (scanSession.statusReason && scanSession.statusReason !== "market_closed_indicative") {
+            segments.push(`raison : ${scanSession.statusReason}`);
+          }
+          if (scanSession.historical?.savedAt) {
+            segments.push(`cache du ${String(scanSession.historical.savedAt).replace("T", " ").slice(0, 19)} UTC`);
+          }
+          if (scanSession.verdicts) segments.push(formatIbkrVerdictCounts(scanSession.verdicts));
+          if (status === SCAN_DATA_STATUS.INCOMPLETE && scanSession.indicative !== true) {
+            segments.push("lignes validées consultables, non exécutables (session incomplète)");
+          }
+          if (indicativeNow) segments.push("recommandations non validées en temps réel");
+          if (scanSession.transportComplete === false) segments.push("transport incomplet");
+          if (scanSession.financialComplete === false) segments.push("validation financière incomplète");
+          if (status !== SCAN_DATA_STATUS.RUNNING) {
+            segments.push(
+              `${actionableComboCandidateRows.length} actionnable(s) validée(s) IBKR / ${comboCandidateRows.length} affichée(s)`
+            );
+          }
+          if (!actionableSessionId && status !== SCAN_DATA_STATUS.RUNNING && !indicativeNow) segments.push("non actionnable");
+          return (
+            <div
+              data-testid="scan-data-status"
+              data-status={status}
+              data-session-id={scanSession.id}
+              className={`mb-4 rounded-xl border px-3 py-2 text-xs leading-5 shadow-sm ${tone}`}
+            >
+              <span className="font-semibold">Session {scanSession.id}</span>
+              <span className="mx-1.5 opacity-60">·</span>
+              <span>{scanSession.kind}</span>
+              {segments.map((seg, i) => (
+                <React.Fragment key={i}>
+                  <span className="mx-1.5 opacity-60">·</span>
+                  <span>{seg}</span>
+                </React.Fragment>
+              ))}
+              {scanSession.ibkrError ? (
+                <div className="mt-1 text-rose-300">Erreur IBKR : {scanSession.ibkrError}</div>
+              ) : null}
+              {scanSession.yahooError ? (
+                <div className="mt-1 text-rose-300">Erreur Yahoo : {scanSession.yahooError}</div>
+              ) : null}
+            </div>
+          );
+        })() : null}
+
         {(watchlistLoading || loadingScan) && (
           <div className="mb-6 rounded-2xl border border-slate-700 bg-slate-900 p-4 shadow-sm">
             <div className="flex items-center justify-between text-sm text-slate-300">
@@ -18220,7 +19040,11 @@ export default function Dashboard() {
               <span>
                 {watchlistLoading
                   ? "…"
-                  : `${Math.min(tickersForScan.length, poolScanLimit)} tickers envoyés`}
+                  : `${
+                      scanSession?.status === SCAN_DATA_STATUS.RUNNING && scanSession?.params?.tickerCount != null
+                        ? Math.min(scanSession.params.tickerCount, scanSession.params.poolScanLimit ?? scanSession.params.tickerCount)
+                        : Math.min(tickersForScan.length, poolScanLimit)
+                    } tickers envoyés`}
               </span>
             </div>
             <div className="mt-3">
@@ -18239,7 +19063,7 @@ export default function Dashboard() {
               segments.push(marketClosedNow ? "Marché fermé" : "Marché ouvert");
               if (selectedExpiration) segments.push(`Réelle : ${selectedExpiration}`);
               if (dataSource === "ibkr_direct" || dataSource === "backend") {
-                segments.push(`${scanMeta.kept} retenus IBKR sur ${scanMeta.scanned} scannés`);
+                segments.push(sourceScanSummary);
               } else {
                 segments.push("snapshot local (fallback)");
               }
@@ -18347,9 +19171,21 @@ export default function Dashboard() {
             </Card>
 
             <div id="section-portefeuille" className="scroll-mt-4" />
+            {actionableComboCandidateRows.length === 0 && indicativeComboCandidateRows.length === 0 && comboCandidateRows.length > 0 ? (
+              <div
+                data-testid="combos-actionability-notice"
+                className="rounded-xl border border-amber-800 bg-amber-950/30 px-3 py-2 text-xs text-amber-200"
+              >
+                Combinaisons non calculées : aucune ligne validée IBKR dans la session courante
+                {scanSession?.status ? ` (${formatScanDataStatusLabel(scanSession.status)})` : ""}. Les lignes
+                affichées restent consultables, non actionnables.
+              </div>
+            ) : null}
             <PortfolioCombos
               combos={combos}
-              candidates={comboCandidateRows}
+              candidates={comboEngineRows}
+              indicative={indicativeComboCandidateRows.length > 0}
+              indicativeWarning={closedMarketIndicativeWarning(scanSession)}
               capital={Number(capital)}
               maxCapitalPct={Number(maxCapitalPct)}
               maxPositions={Number(maxPositions)}
@@ -18457,6 +19293,8 @@ export default function Dashboard() {
       </div>
       <DetailModal
         item={selectedItem}
+        scanSession={scanSession}
+        validityClockMs={validityClockMs}
         seasonalityEntry={
           selectedItem
             ? seasonalityMap[String(selectedItem.ticker ?? "").trim().toUpperCase()] ?? null
